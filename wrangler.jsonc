@@ -1,0 +1,27 @@
+{
+  "name": "limitbar-landing",
+  "compatibility_date": "2026-12-18",
+  "workers_dev": false,
+  "assets": {
+    "directory": "./Landing",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+  "routes": [
+    {
+      "pattern": "limitbar.artsvit.com",
+      "custom_domain": true
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

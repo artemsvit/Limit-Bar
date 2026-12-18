@@ -6,7 +6,7 @@ Limit Bar is a macOS menu bar utility that shows AI usage limits (current and we
 
 - `Limit Bar/`, `Limit Bar.xcodeproj` (scheme `Limit Bar`), `Tests/`.
 - `Vendor/`: third-party code. `Packaging/`: DMG assets. `Config/`: build settings.
-- `Landing/`: website `https://limitbar.artsvit.com` (release history at `/releases/`).
+- `Landing/`: website `https://limitbar.artsvit.com` (release history at `/releases/`), deployed via `wrangler.jsonc` (`limitbar-landing`).
 - `script/build_and_run.sh`: Debug build and run. `scripts/build-signed-dmg.sh`, `scripts/publish-release.sh <version> <build>`.
 - `.github/workflows/release.yml`: manual release workflow (inputs `version`, `build`) on `macos-26`.
 - `docs/sparkle-updates.md`, `docs/releases/`. `.agents/skills/`: also holds third-party skills (`accessibility`, `bash-defensive-patterns`, `frontend-design`, `seo`).
@@ -19,6 +19,7 @@ Limit Bar is a macOS menu bar utility that shows AI usage limits (current and we
 | Tests | `xcodebuild test -project "Limit Bar.xcodeproj" -scheme "Limit Bar" -destination 'platform=macOS' -derivedDataPath <scratch>/dd` |
 | Local release | `./scripts/publish-release.sh <version> <build>` |
 | CI release | `gh workflow run release.yml -f version=<v> -f build=<n>` |
+| Deploy landing | `npx wrangler deploy` |
 
 ## Rules
 
