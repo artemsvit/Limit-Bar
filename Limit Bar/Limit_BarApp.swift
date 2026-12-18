@@ -28,11 +28,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private let store = LimitStore()
     private let appUpdater = AppUpdater.shared
     private var statusController: StatusBarController?
+    private var appearanceObservation: NSKeyValueObservation?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        NSApp.applicationIconImage = NSImage(named: "AppLogo")
+        syncApplicationIcon()
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.syncApplicationIcon()
+            }
+        }
         UNUserNotificationCenter.current().delegate = self
+    }
+
+    private func syncApplicationIcon() {
+        NSApp.applicationIconImage = ErrorAlertPresenter.appAlertIcon(size: 256) ?? NSImage(named: "AppLogo")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -40,6 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             UsageNotificationCenter.requestAuthorizationIfNeeded()
         }
         statusController = StatusBarController(store: store)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            LocalUsageTelemetryStore.shared.refreshIfNeeded(duration: 86_400, bucketCount: 12)
+        }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--preview-recovery") {
             let preview = LimitStore(isPreview: true)
@@ -48,9 +61,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             SettingsWindowPresenter.shared.open(store: preview)
         } else if ProcessInfo.processInfo.arguments.contains("--show-settings") {
             SettingsWindowPresenter.shared.open(store: store)
-        }
-        if ProcessInfo.processInfo.arguments.contains("--show-history") {
-            UsageHistoryWindowPresenter.shared.open()
         }
         #endif
     }
@@ -197,6 +207,7 @@ final class StatusBarController: NSObject {
             refreshIcon()
             // Opening the menu is the one moment freshness actually matters.
             store.refreshCoordinator.popoverWillShow()
+            LocalUsageTelemetryStore.shared.refreshIfNeeded(duration: 86_400, bucketCount: 12)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }
@@ -288,7 +299,7 @@ final class UsageStatusIconView: NSView, NSViewToolTipOwner {
     }
 
     private static func percentText(for service: ServiceLimit) -> String {
-        service.current.map { "\($0.remainingPercent)" } ?? "--"
+        (service.current ?? service.weekly).map { "\($0.remainingPercent)" } ?? "--"
     }
 
     /// Each segment is sized to its own value, so a short "0" doesn't drag along

@@ -60,17 +60,21 @@ struct NotificationStatusView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: status.status == .allowed ? "checkmark.circle" : "bell.badge")
-                    .foregroundStyle(status.status == .allowed ? Color.secondary : Color.orange)
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: status.status == .allowed ? "checkmark.circle.fill" : "bell.badge")
+                    .font(.system(size: 13))
+                    .foregroundStyle(status.status == .allowed ? SettingsPalette.thresholdEarly : Color.orange)
                     .accessibilityHidden(true)
-                Text(message).font(.caption).fixedSize(horizontal: false, vertical: true)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if status.status == .notRequested {
-                    Button("Allow alerts") { status.requestAuthorization() }
+                    SettingsPillButton(title: "Allow alerts") { status.requestAuthorization() }
                         .disabled(status.isRequesting)
                 } else {
-                    Button("System Settings") { status.openSettings() }
+                    SettingsPillButton(title: "System Settings") { status.openSettings() }
                 }
             }
             if let deliveryMessage = status.deliveryMessage {
@@ -86,11 +90,11 @@ struct NotificationStatusView: View {
     private var message: String {
         switch status.status {
         case .checking: return "Checking macOS notification permission…"
-        case .notRequested: return "macOS permission is required to show alerts."
-        case .denied: return "Notifications are blocked by macOS. Enable them in System Settings."
-        case .quiet: return "Banner alerts are off in macOS. Check your notification settings."
-        case .allowed: return "macOS allows alerts. Focus can still silence or delay them."
-        case .unavailable: return "Notification status is unavailable. Check System Settings."
+        case .notRequested: return "Permission required for macOS alerts."
+        case .denied: return "Blocked in macOS. Enable in System Settings."
+        case .quiet: return "Banners are off in System Settings."
+        case .allowed: return "Notifications enabled. Focus can silence alerts."
+        case .unavailable: return "Notification status unavailable."
         }
     }
 }

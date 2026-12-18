@@ -1,6 +1,6 @@
 # Limit Bar
 
-Limit Bar is a macOS menu bar utility that keeps AI usage limits visible while you work. It reads local Codex and Claude Code sessions, shows current and weekly remaining balance, highlights reset timing, and can notify you before you start a task that will run past your available headroom.
+Limit Bar is a macOS menu bar utility that keeps AI usage limits visible while you work. It reads local Codex, Claude Code, and Antigravity sessions, shows current and weekly remaining balance, highlights reset timing, and can notify you before you start a task that will run past your available headroom.
 
 ## Highlights
 
@@ -8,7 +8,7 @@ Limit Bar is a macOS menu bar utility that keeps AI usage limits visible while y
 - Local-first provider integration with installed CLI sessions
 - Configurable low-balance notifications and test notifications
 - Recovery alerts after depleted usage becomes available again
-- Local usage history with 24-hour, 7-day, and 30-day charts
+- Local in-popover Usage Stats with 24-hour, 7-day, and 30-day burn slots, token counts, and quota cycles
 - macOS notification permission status and direct access to System Settings
 - Reconnect actions with guidance after provider refresh failures
 - Start at login support
@@ -19,12 +19,13 @@ Limit Bar is a macOS menu bar utility that keeps AI usage limits visible while y
 
 - Codex
 - Claude Code
+- Antigravity
 
 Gemini scaffolding exists in the codebase, but the shipped app currently focuses on the providers above.
 
 ## Download
 
-Latest release: [Limit Bar 1.2.0 DMG](https://github.com/artemsvit/Limit-Bar/releases/download/v1.2.0/Limit-Bar-1.2.0.dmg)
+Latest release: [Limit Bar 1.3.0 DMG](https://github.com/artemsvit/Limit-Bar/releases/download/v1.3.0/Limit-Bar-1.3.0.dmg)
 
 Release notes: [Limit Bar release history](https://limitbar.artsvit.com/releases/)
 
@@ -45,22 +46,17 @@ The app uses Sparkle for signed in-app updates.
 - Appcast feed: [appcast.xml](https://github.com/artemsvit/Limit-Bar/releases/download/updates/appcast.xml)
 - Update configuration notes: [docs/sparkle-updates.md](docs/sparkle-updates.md)
 
-## Usage history and recovery alerts
+## Usage Stats and recovery alerts
 
-Open **Usage history** from the menu bar chart button or **View history** in Settings.
-Provider cards show the latest recorded balances. Filter by 1 hour, 24 hours, 7 days, or
-30 days, and switch between session and weekly limits. Summary cards show the latest
-and lowest remaining balances, observed decreases, and reading counts.
-
-The chart focuses on the recorded span by default; **Full period** shows the entire
-selected period. Select a chart time or a row in **Recorded readings** to inspect exact
-values. **Export CSV** saves the filtered readings. Observed decreases
-exclude intervals longer than 30 minutes and do not estimate token consumption.
+Switch to **Usage Stats** inside the menu bar popover using the chart icon. Filter by
+24 hours, 7 days, or 30 days, and switch between session and weekly limits. Provider cards
+show burned tokens or local chat counts, quota cycles used, burn pace or runway, and
+hoverable activity bars. **Export CSV** saves recorded observations. Local telemetry scans
+existing Codex and Claude Code session logs on disk without uploading anything.
 
 Successful refreshes record up to one observation per provider per five-minute interval.
-History starts when this version runs; it does not backfill earlier usage. Records expire
-after 30 days and stay in `~/Library/Application Support/Limit Bar/usage-history-v1.json`.
-Recording can be paused and all history can be cleared in the history window.
+Records expire after 30 days and stay in `~/Library/Application Support/Limit Bar/usage-history-v1.json`.
+Recording can be paused and saved history can be cleared in Usage Stats or Settings.
 
 Recovery alerts are enabled by default when usage notifications are on. After an observed
 limit reaches 0%, a later successful refresh must confirm at least 5% remaining in that
@@ -83,8 +79,8 @@ Project layout:
 Useful release scripts:
 
 ```sh
-scripts/build-signed-dmg.sh 1.2.0 17
-scripts/publish-release.sh 1.2.0 17
+scripts/build-signed-dmg.sh 1.3.0 18
+scripts/publish-release.sh 1.3.0 18
 ```
 
 `build-signed-dmg.sh` produces the signed distribution artifacts. `publish-release.sh` publishes the GitHub release assets and Sparkle appcast.

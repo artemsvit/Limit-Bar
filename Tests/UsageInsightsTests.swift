@@ -68,6 +68,17 @@ struct UsageInsightsTests {
         let analysis = HistoryAnalysis(samples: readings.reversed(), window: .session)
         expect(analysis.observedDrop == 30, "Drops exclude reset increases, long gaps, and unavailable data")
         expect(analysis.balanceIncreases == 1, "Balance increases are counted independently of drops")
+        expect(analysis.resetCount == 1 && analysis.coveredDuration == 900 && analysis.dropRatePerHour == nil,
+               "Short coverage below 30m avoids noisy pace extrapolation")
+        let sustained = (0..<7).map { index in
+            UsageHistorySample(provider: "Claude Code", date: now.addingTimeInterval(Double(index) * 300), session: 100 - index * 5, weekly: 80)
+        }
+        let sustainedAnalysis = HistoryAnalysis(samples: sustained, window: .session)
+        expect(sustainedAnalysis.coveredDuration == 1_800 && sustainedAnalysis.dropRatePerHour == 60,
+               "Sustained coverage computes hourly burn rate")
+        let buckets = sustainedAnalysis.burnBuckets(count: 4, duration: 3_600, now: now.addingTimeInterval(1_800))
+        expect(buckets.count == 4 && buckets.map(\.burned).reduce(0, +) == 30,
+               "Burn buckets preserve total consumed percentage across time slots")
         expect(analysis.latest?.value == 10 && analysis.lowest?.value == 10, "Summary uses the selected window")
         expect(analysis.readings[4].followsGap && analysis.readings[4].change == nil, "A recording gap is explicit")
         expect(analysis.readings[5].segment != analysis.readings[6].segment, "Unknown readings split the chart")
@@ -86,6 +97,68 @@ struct UsageInsightsTests {
         expect(csv.contains("\"Provider, \"\"test\"\"\""), "CSV escapes commas and quotes")
         expect(csv.contains(",50,\r\n"), "CSV leaves unknown balances empty")
         print("PASS analysis: gaps, resets, exact selection, window separation, extrema preservation, and CSV export")
+
+        // RefreshPolicy: per-provider due dates, post-reset confirmation, and open-popover freshness
+        let codexSnap = ProviderRefreshSnapshot(
+            lastAttemptAt: now.addingTimeInterval(-115),
+            lastUpdated: now.addingTimeInterval(-115),
+            lastActivityAt: nil,
+            lastAttemptFailed: false,
+            knownResets: [now.addingTimeInterval(3_600)]
+        )
+        let claudeSnap = ProviderRefreshSnapshot(
+            lastAttemptAt: now.addingTimeInterval(-10),
+            lastUpdated: now.addingTimeInterval(-10),
+            lastActivityAt: now.addingTimeInterval(-12),
+            lastAttemptFailed: false,
+            knownResets: [now.addingTimeInterval(3_600)]
+        )
+        expect(RefreshPolicy.isDue(codexSnap, standardInterval: 120, tolerance: 5, now: now),
+               "Idle provider becomes due at standard interval even when another provider just refreshed")
+        expect(!RefreshPolicy.isDue(claudeSnap, standardInterval: 120, tolerance: 5, now: now),
+               "Recently refreshed provider is not due early")
+        expect(!RefreshPolicy.shouldRefreshOnOpen(claudeSnap, maxAge: 15, now: now),
+               "Fresh provider without newer disk activity skips popover refresh")
+
+        let postActivitySnap = ProviderRefreshSnapshot(
+            lastAttemptAt: now.addingTimeInterval(-10),
+            lastUpdated: now.addingTimeInterval(-10),
+            lastActivityAt: now.addingTimeInterval(-2),
+            lastAttemptFailed: false,
+            knownResets: []
+        )
+        expect(RefreshPolicy.shouldRefreshOnOpen(postActivitySnap, maxAge: 15, now: now),
+               "Disk activity after last refresh triggers immediate popover refresh")
+
+        let passedResetSnap = ProviderRefreshSnapshot(
+            lastAttemptAt: now.addingTimeInterval(-5),
+            lastUpdated: now.addingTimeInterval(-5),
+            lastActivityAt: nil,
+            lastAttemptFailed: false,
+            knownResets: [now.addingTimeInterval(-20)]
+        )
+        let resetDue = RefreshPolicy.nextDueDate(for: passedResetSnap, standardInterval: 300, now: now)
+        expect(resetDue <= now.addingTimeInterval(20),
+               "Recently passed reset schedules short follow-up instead of waiting full interval")
+        expect(RefreshPolicy.shouldRefreshOnOpen(passedResetSnap, maxAge: 15, now: now),
+               "Passed reset boundary refreshes on popover open")
+        print("PASS refresh-policy: independent due dates, post-activity popover refresh, and reset confirmation")
+
+        // ThresholdNotificationPolicy: escalation, re-arm margin, and re-arm cleanup
+        let thresholds = [50, 20, 5]
+        let firstCross = ThresholdNotificationPolicy.evaluate(remaining: 48, previousNotifiedLevel: nil, thresholds: thresholds)
+        expect(firstCross.notifyLevel == 50 && firstCross.updatedNotifiedLevel == 50 && !firstCross.didRearm,
+               "First threshold crossing alerts at 50")
+        let wobble = ThresholdNotificationPolicy.evaluate(remaining: 52, previousNotifiedLevel: 50, thresholds: thresholds)
+        expect(wobble.notifyLevel == nil && wobble.updatedNotifiedLevel == 50 && !wobble.didRearm,
+               "Small bounce within rearm margin does not rearm")
+        let rearmed = ThresholdNotificationPolicy.evaluate(remaining: 56, previousNotifiedLevel: 50, thresholds: thresholds)
+        expect(rearmed.notifyLevel == nil && rearmed.updatedNotifiedLevel == nil && rearmed.didRearm,
+               "Climbing past rearm margin clears notified state")
+        let escalated = ThresholdNotificationPolicy.evaluate(remaining: 0, previousNotifiedLevel: 20, thresholds: thresholds)
+        expect(escalated.notifyLevel == 5 && escalated.updatedNotifiedLevel == 5,
+               "Severe drop escalates from 20 to 5")
+        print("PASS threshold-policy: crossing, wobble guard, rearm cleanup, and escalation")
     }
 
     private static func expect(_ condition: Bool, _ message: String) {

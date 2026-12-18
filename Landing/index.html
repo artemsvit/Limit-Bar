@@ -19,7 +19,7 @@
   <meta property="og:url" content="https://limitbar.artsvit.com/">
   <meta property="og:image" content="https://limitbar.artsvit.com/og-image.png">
   <meta property="og:image:alt" content="Limit Bar preview showing menu bar usage tracking for Codex, Claude Code, and Antigravity">
-  <meta property="og:image:width" content="1199">
+  <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Limit Bar - Free macOS menu bar app for AI usage tracking">
@@ -34,7 +34,7 @@
   <link rel="shortcut icon" href="/favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="manifest" href="/site.webmanifest" />
-  <link rel="stylesheet" href="styles.css?v=20261016-history">
+  <link rel="stylesheet" href="styles.css?v=20261218-stats">
   <script type="application/ld+json">
     {
       "@context": "https://schema.org",
@@ -51,7 +51,7 @@
           "name": "Limit Bar",
           "applicationCategory": "UtilitiesApplication",
           "operatingSystem": "macOS 15.6+",
-          "softwareVersion": "1.1.3",
+          "softwareVersion": "1.3.0",
           "isAccessibleForFree": true,
           "offers": {
             "@type": "Offer",
@@ -59,7 +59,7 @@
             "priceCurrency": "USD",
             "availability": "https://schema.org/InStock"
           },
-          "description": "Limit Bar is a free macOS menu bar app for tracking Codex, Claude Code, and Antigravity usage, reset timers, and low-balance alerts from local CLI sessions.",
+          "description": "Limit Bar is a free macOS menu bar app for tracking Codex, Claude Code, and Antigravity usage, reset timers, low-balance and recovery alerts, and in-popover usage stats from local CLI sessions.",
           "url": "https://limitbar.artsvit.com/",
           "downloadUrl": "https://github.com/artemsvit/Limit-Bar/releases/latest",
           "image": "https://limitbar.artsvit.com/og-image.png",
@@ -74,7 +74,8 @@
             "Claude Code usage tracking",
             "Antigravity usage tracking",
             "Current and weekly reset timers",
-            "Low-balance notifications",
+            "In-popover Usage Stats with local token and quota telemetry",
+            "Low-balance and recovery notifications",
             "Signed Sparkle updates"
           ]
         },
@@ -124,7 +125,7 @@
       <div class="header-actions">
         <a
           class="primary-button"
-          href="https://github.com/artemsvit/Limit-Bar/releases/download/v1.2.0/Limit-Bar-1.2.0.dmg"
+          href="https://github.com/artemsvit/Limit-Bar/releases/download/v1.3.0/Limit-Bar-1.3.0.dmg"
           data-release-download
           aria-label="Download Free: Limit Bar for macOS"
           target="_blank"
@@ -146,7 +147,7 @@
         <div class="hero-actions">
           <a
             class="primary-button"
-            href="https://github.com/artemsvit/Limit-Bar/releases/download/v1.2.0/Limit-Bar-1.2.0.dmg"
+            href="https://github.com/artemsvit/Limit-Bar/releases/download/v1.3.0/Limit-Bar-1.3.0.dmg"
             data-release-download
             aria-label="Download Free: Limit Bar for macOS"
             target="_blank"
@@ -184,10 +185,31 @@
       <div class="hero-visual" aria-label="Limit Bar interface preview">
         <div class="mac-window">
           <div class="window-header">
-            <strong>AI Usage Limits</strong>
-            <span class="window-actions" aria-hidden="true">
-              <i data-lucide="settings"></i>
-              <i data-lucide="power"></i>
+            <div class="window-brand">
+              <svg class="window-gauge-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                <defs>
+                  <linearGradient id="hdrOuter" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#5EFFED"/>
+                    <stop offset="100%" stop-color="#199CB8"/>
+                  </linearGradient>
+                  <linearGradient id="hdrInner" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#C7B6FF"/>
+                    <stop offset="100%" stop-color="#5B52E0"/>
+                  </linearGradient>
+                </defs>
+                <circle cx="12" cy="12" r="9.2" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="2.6"/>
+                <circle cx="12" cy="12" r="9.2" fill="none" stroke="url(#hdrOuter)" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="42.7 57.8" transform="rotate(-135 12 12)"/>
+                <circle cx="12" cy="12" r="5.5" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="2.4"/>
+                <circle cx="12" cy="12" r="5.5" fill="none" stroke="url(#hdrInner)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="20.4 34.6" transform="rotate(-135 12 12)"/>
+              </svg>
+              <strong>Usage Limits</strong>
+            </div>
+            <span class="window-actions">
+              <a href="#statistics" class="window-action-link" aria-label="Jump to Usage Stats preview" title="Usage Stats">
+                <i data-lucide="line-chart" aria-hidden="true"></i>
+              </a>
+              <i data-lucide="settings" aria-hidden="true"></i>
+              <i data-lucide="power" aria-hidden="true"></i>
             </span>
           </div>
 
@@ -248,7 +270,7 @@
     <section class="section-intro" id="features">
       <p class="eyebrow">Why it feels better</p>
       <h2>Built for developers who want a faster AI usage tracker.</h2>
-      <p class="section-copy">Keep current limits a glance away, with local history when you want to look closer. Built for Codex, Claude Code, and Antigravity on macOS.</p>
+      <p class="section-copy">Keep live limits a glance away, with compact token and quota stats inside the same popover. Built for Codex, Claude Code, and Antigravity on macOS.</p>
     </section>
 
     <section class="feature-layout">
@@ -261,68 +283,176 @@
       <article class="feature-card">
         <span class="feature-icon" aria-hidden="true"><i data-lucide="bell"></i></span>
         <h3>Alerts before it gets annoying.</h3>
-        <p>Set your own thresholds once, then let Limit Bar tap you before your remaining balance gets tight.</p>
+        <p>Set Early, Warn, and Critical thresholds once, plus optional recovery alerts when a depleted limit comes back.</p>
       </article>
 
       <article class="feature-card">
         <span class="feature-icon" aria-hidden="true"><i data-lucide="sparkles"></i></span>
         <h3>Quiet when you do not need it.</h3>
-        <p>It lives in the menu bar, refreshes in the background, and stays out of your way until timing actually matters.</p>
+        <p>It lives in the menu bar, refreshes smoothly in the background, and stays out of your way until timing actually matters.</p>
       </article>
     </section>
 
     <section class="statistics-section" id="statistics" aria-labelledby="statistics-title">
       <div class="statistics-intro">
         <div>
-          <p class="eyebrow">Local usage history</p>
-          <h2 id="statistics-title">See where your usage goes.</h2>
+          <p class="eyebrow">In-popover Usage Stats</p>
+          <h2 id="statistics-title">Tokens, quota cycles, and burn rate at a glance.</h2>
         </div>
-        <p class="section-copy">A quick glance tells you what is left. Your history shows how you got there. Explore session and weekly balances, inspect exact readings, and keep up to 30 days of history on your Mac.</p>
+        <p class="section-copy">Flip to Usage Stats inside the same menu bar popover. See burned tokens from local sessions, quota cycles spent, runway estimates, and 30 days of local burn history.</p>
       </div>
 
-      <div class="statistics-demo" data-statistics-demo>
-        <div class="statistics-window-bar" aria-hidden="true"><span></span><span></span><span></span><small>Limit Bar</small></div>
-        <div class="statistics-window-content">
-          <div class="statistics-heading">
-            <div><h3>Usage history</h3><p>Your available usage, over time.</p></div>
-            <button class="statistics-export" type="button" data-statistics-export><i data-lucide="share" aria-hidden="true"></i>Export CSV</button>
+      <div class="stats-showcase" data-statistics-demo>
+        <div class="stats-editorial">
+          <div class="stats-badge">
+            <span class="stats-badge-dot" aria-hidden="true"></span>
+            Inside the menu bar popover
           </div>
-          <div class="statistics-providers" role="group" aria-label="Preview provider">
-            <button type="button" class="statistics-provider" data-statistics-provider="codex" aria-pressed="true"><img src="assets/codex.png" alt="" width="28" height="28"><span><strong>Codex</strong><small data-statistics-provider-value="codex">33% · session</small></span><span class="statistics-provider-check" aria-hidden="true">✓</span></button>
-            <button type="button" class="statistics-provider" data-statistics-provider="claude" aria-pressed="false"><img src="assets/claude-code.png" alt="" width="28" height="28"><span><strong>Claude</strong><small data-statistics-provider-value="claude">91% · session</small></span><span class="statistics-provider-check" aria-hidden="true">✓</span></button>
-            <button type="button" class="statistics-provider" data-statistics-provider="antigravity" aria-pressed="false"><img src="assets/antigravity.png" alt="" width="28" height="28"><span><strong>Antigravity</strong><small data-statistics-provider-value="antigravity">64% · session</small></span><span class="statistics-provider-check" aria-hidden="true">✓</span></button>
-          </div>
-          <div class="statistics-controls"><span class="statistics-period">24 hours <span>· 8 readings</span></span><div class="statistics-windows" role="group" aria-label="Preview usage window"><button type="button" data-statistics-window="session" aria-pressed="true">Session</button><button type="button" data-statistics-window="weekly" aria-pressed="false">Weekly</button></div></div>
-          <div class="statistics-metrics">
-            <div><span>Latest remaining</span><strong data-statistics-latest>33%</strong><small>Last recorded balance</small></div>
-            <div><span>Lowest remaining</span><strong data-statistics-lowest>33%</strong><small>In this recorded span</small></div>
-            <div><span>Observed drop</span><strong data-statistics-drop>63 <em>pp</em></strong><small>Percentage points</small></div>
-          </div>
-          <div class="statistics-chart-card">
-            <div class="statistics-chart-heading"><strong data-statistics-chart-title>Session remaining</strong><span>Recorded span</span></div>
-            <div class="statistics-chart" aria-hidden="true">
-              <div class="statistics-axis"><span>100%</span><span>50%</span><span>0%</span></div>
-              <svg viewBox="0 0 700 200" preserveAspectRatio="none">
-                <defs><linearGradient id="statistics-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity=".18"/><stop offset="100%" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>
-                <g class="statistics-grid"><path d="M10 10H690 M10 100H690 M10 190H690"/></g>
-                <path class="statistics-area" data-statistics-area d="M10 17 L107 28 L204 50 L301 50 L398 73 L495 96 L592 109 L690 131 L690 190 L10 190Z"/>
-                <path class="statistics-line" data-statistics-line pathLength="1" d="M10 17 L107 28 L204 50 L301 50 L398 73 L495 96 L592 109 L690 131"/>
-                <line class="statistics-guide" data-statistics-guide x1="690" x2="690" y1="10" y2="190"/>
-                <circle class="statistics-point" data-statistics-point cx="690" cy="131" r="4"/>
-              </svg>
+          <h3>Built to answer what you actually burned.</h3>
+          <p class="stats-editorial-copy">Instead of opening a separate window for vague percentage drops, switch straight to <strong>Usage Stats</strong> and read real work done across providers.</p>
+
+          <div class="stats-callouts">
+            <div class="stats-callout">
+              <span class="stats-callout-icon" aria-hidden="true"><i data-lucide="cpu"></i></span>
+              <div>
+                <strong>Local token &amp; chat totals</strong>
+                <p>Reads local Codex and Claude Code JSONL sessions on disk, plus local Antigravity chats with quota-only tracking.</p>
+              </div>
             </div>
-            <div class="statistics-times" aria-hidden="true"><span>9:00 AM</span><span>9:45 AM</span><span>10:45 AM</span></div>
-            <div class="statistics-inspection" role="status" aria-live="polite" aria-atomic="true"><span><small data-statistics-reading-label>Latest reading · 10:45 AM</small><strong data-statistics-selected>33% session <span>·</span> 68% weekly</strong></span><span class="statistics-local"><i data-lucide="hard-drive" aria-hidden="true"></i>Only on your Mac</span></div>
+
+            <div class="stats-callout">
+              <span class="stats-callout-icon" aria-hidden="true"><i data-lucide="gauge"></i></span>
+              <div>
+                <strong>Quota cycles &amp; runway</strong>
+                <p>Counts full 5-hour or weekly resets (like <code>1.8× 5H QUOTAS</code>) alongside live burn pace and remaining runway.</p>
+              </div>
+            </div>
+
+            <div class="stats-callout">
+              <span class="stats-callout-icon" aria-hidden="true"><i data-lucide="activity"></i></span>
+              <div>
+                <strong>Interactive burn slots</strong>
+                <p>Hover or tap any slot in the popover to inspect exact token volume or cap burn across 24h, 7d, or 30d.</p>
+              </div>
+            </div>
           </div>
-          <div class="statistics-readings" aria-label="Inspect sample readings">
-            <div class="statistics-reading-head" aria-hidden="true"><span>Recorded</span><span>Session</span><span>Weekly</span><span>Change</span></div>
-            <button type="button" data-statistics-reading="7" aria-pressed="true"><span>10:45 AM</span><span data-statistics-row-session="7">33%</span><span data-statistics-row-weekly="7">68%</span><span data-statistics-row-change="7">−12 pp</span></button>
-            <button type="button" data-statistics-reading="6" aria-pressed="false"><span>10:30 AM</span><span data-statistics-row-session="6">45%</span><span data-statistics-row-weekly="6">70%</span><span data-statistics-row-change="6">−7 pp</span></button>
-            <button type="button" data-statistics-reading="5" aria-pressed="false"><span>10:15 AM</span><span data-statistics-row-session="5">52%</span><span data-statistics-row-weekly="5">72%</span><span data-statistics-row-change="5">−13 pp</span></button>
+
+          <div class="stats-readout-box" role="status" aria-live="polite" aria-atomic="true">
+            <span class="stats-readout-label">Inspector</span>
+            <strong data-stats-live-readout>Hover or select any bar slot in the popover to inspect burn activity.</strong>
+          </div>
+        </div>
+
+        <div class="stats-popover-stage">
+          <div class="stats-popover" aria-label="Interactive Usage Stats popover preview">
+            <div class="stats-popover-header">
+              <div class="stats-popover-title">
+                <span class="stats-back-chevron" aria-hidden="true"><i data-lucide="chevron-left"></i></span>
+                <strong>Usage Stats</strong>
+              </div>
+              <span class="window-actions" aria-hidden="true">
+                <span class="stats-action-active"><i data-lucide="line-chart"></i></span>
+                <i data-lucide="settings"></i>
+                <i data-lucide="power"></i>
+              </span>
+            </div>
+
+            <div class="stats-controls-row">
+              <div class="stats-segment" role="group" aria-label="Stats timeframe">
+                <button type="button" data-stats-period="24h" aria-pressed="true">24h</button>
+                <button type="button" data-stats-period="7d" aria-pressed="false">7d</button>
+                <button type="button" data-stats-period="30d" aria-pressed="false">30d</button>
+              </div>
+              <div class="stats-segment" role="group" aria-label="Stats quota window">
+                <button type="button" data-stats-window="session" aria-pressed="true">Session</button>
+                <button type="button" data-stats-window="weekly" aria-pressed="false">Weekly</button>
+              </div>
+            </div>
+
+            <div class="stats-cards-stack">
+              <article class="stats-provider-card" data-stats-provider="codex" style="--provider-accent: #5D73FF;">
+                <div class="stats-card-head">
+                  <div class="stats-provider-id">
+                    <img src="assets/codex.png" alt="" class="stats-provider-icon" width="19" height="19">
+                    <strong>Codex</strong>
+                    <span class="stats-fallback-chip" data-stats-chip>Weekly</span>
+                  </div>
+                  <span class="stats-card-status is-depleted" data-stats-status>Depleted</span>
+                </div>
+                <div class="stats-metrics-row">
+                  <div class="stats-metric-cell" data-stats-metric="0"><strong>33.9M</strong><span>TOKENS</span></div>
+                  <div class="stats-metric-cell" data-stats-metric="1"><strong>0%</strong><span>OF WEEKLY CAP</span></div>
+                  <div class="stats-metric-cell" data-stats-metric="2"><strong>Idle</strong><span>PACE</span></div>
+                </div>
+                <p class="stats-context-line" data-stats-context>182K out · 31.4M cached · 9 chats</p>
+                <div class="stats-bars-grid" data-stats-bars></div>
+                <div class="stats-bars-axis" aria-hidden="true">
+                  <span data-stats-axis-start>24h ago</span>
+                  <span>Now</span>
+                </div>
+              </article>
+
+              <article class="stats-provider-card" data-stats-provider="claude" style="--provider-accent: #D97757;">
+                <div class="stats-card-head">
+                  <div class="stats-provider-id">
+                    <img src="assets/claude-code.png" alt="" class="stats-provider-icon" width="19" height="19">
+                    <strong>Claude</strong>
+                    <span class="stats-fallback-chip" data-stats-chip hidden></span>
+                  </div>
+                  <span class="stats-card-status" data-stats-status>54% left</span>
+                </div>
+                <div class="stats-metrics-row">
+                  <div class="stats-metric-cell" data-stats-metric="0"><strong>508M</strong><span>TOKENS</span></div>
+                  <div class="stats-metric-cell" data-stats-metric="1"><strong>1.8×</strong><span>5H QUOTAS</span></div>
+                  <div class="stats-metric-cell" data-stats-metric="2"><strong>2</strong><span>RESETS</span></div>
+                </div>
+                <p class="stats-context-line" data-stats-context>414K out · 480M cached · 41 chats</p>
+                <div class="stats-bars-grid" data-stats-bars></div>
+                <div class="stats-bars-axis" aria-hidden="true">
+                  <span data-stats-axis-start>24h ago</span>
+                  <span>Now</span>
+                </div>
+              </article>
+
+              <article class="stats-provider-card" data-stats-provider="antigravity" style="--provider-accent: #2DBE82;">
+                <div class="stats-card-head">
+                  <div class="stats-provider-id">
+                    <img src="assets/antigravity.png" alt="" class="stats-provider-icon" width="19" height="19">
+                    <strong>Antigravity</strong>
+                    <span class="stats-fallback-chip" data-stats-chip hidden></span>
+                  </div>
+                  <span class="stats-card-status" data-stats-status>77% left</span>
+                </div>
+                <div class="stats-metrics-row">
+                  <div class="stats-metric-cell" data-stats-metric="0"><strong>5</strong><span>CHATS</span></div>
+                  <div class="stats-metric-cell" data-stats-metric="1"><strong>23%</strong><span>OF 5H CAP</span></div>
+                  <div class="stats-metric-cell" data-stats-metric="2"><strong>~14h</strong><span>RUNWAY</span></div>
+                </div>
+                <p class="stats-context-line" data-stats-context>5 local chats · 5%/h · quota-only</p>
+                <div class="stats-bars-grid" data-stats-bars></div>
+                <div class="stats-bars-axis" aria-hidden="true">
+                  <span data-stats-axis-start>24h ago</span>
+                  <span>Now</span>
+                </div>
+              </article>
+            </div>
+
+            <div class="stats-popover-footer">
+              <button type="button" class="stats-recording-pill" data-stats-recording aria-pressed="true">
+                <span class="stats-rec-dot" aria-hidden="true"></span>
+                <span>Recording</span>
+              </button>
+              <div class="stats-footer-actions">
+                <button type="button" class="stats-footer-link" data-statistics-export>Export CSV</button>
+                <span aria-hidden="true">·</span>
+                <button type="button" class="stats-footer-link" data-stats-clear>Clear</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
-      <div class="statistics-footnotes"><p>Interactive preview · Sample data</p><p><i data-lucide="lock-keyhole" aria-hidden="true"></i>Stored locally. Pause or clear it anytime.</p><p><i data-lucide="file-down" aria-hidden="true"></i>Export your readings as CSV.</p></div>
+
+      <div class="statistics-footnotes"><p>Interactive preview · Sample data</p><p><i data-lucide="lock-keyhole" aria-hidden="true"></i>Stored locally for 30 days. Pause or clear it anytime.</p><p><i data-lucide="file-down" aria-hidden="true"></i>Export saved observations as CSV.</p></div>
     </section>
 
     <section class="split-section" id="local">
@@ -393,7 +523,7 @@
       <div class="section-intro faq-intro">
         <p class="eyebrow">FAQ</p>
         <h2 id="faq-title">Questions people search before they download.</h2>
-        <p class="section-copy">A quick overview of what Limit Bar does, how it works, and why it is useful if you use Codex or Claude Code every day.</p>
+        <p class="section-copy">A quick overview of what Limit Bar does, how it works, and why it is useful if you use Codex, Claude Code, or Antigravity every day.</p>
       </div>
 
       <div class="faq-grid">
@@ -422,7 +552,7 @@
       </div>
       <a
         class="primary-button"
-        href="https://github.com/artemsvit/Limit-Bar/releases/download/v1.2.0/Limit-Bar-1.2.0.dmg"
+        href="https://github.com/artemsvit/Limit-Bar/releases/download/v1.3.0/Limit-Bar-1.3.0.dmg"
         data-release-download
         target="_blank"
         rel="noopener noreferrer"
@@ -446,7 +576,7 @@
     <span class="footer-credit">© 2026 <span translate="no">Limit Bar</span> by <a href="https://artsvit.com" target="_blank" rel="noopener noreferrer" translate="no">Artem Svitelskyi</a></span>
   </footer>
 
-  <script src="statistics.js?v=20261016-history" defer></script>
+  <script src="statistics.js?v=20261218-stats" defer></script>
   <script src="https://unpkg.com/lucide@0.542.0/dist/umd/lucide.min.js"></script>
   <script>
     lucide.createIcons({

@@ -69,3 +69,118 @@ struct NotificationPreferences: Codable, Equatable {
             }
     }
 }
+
+struct ProviderRefreshSnapshot: Equatable {
+    var lastAttemptAt: Date?
+    var lastUpdated: Date?
+    var lastActivityAt: Date?
+    var lastAttemptFailed: Bool
+    var knownResets: [Date]
+}
+
+enum RefreshPolicy {
+    static func nextDueDate(
+        for service: ProviderRefreshSnapshot,
+        standardInterval: TimeInterval,
+        postResetDelay: TimeInterval = 15,
+        resetConfirmWindow: TimeInterval = 180,
+        resetRetryLead: TimeInterval = 45,
+        resetRetrySpacing: TimeInterval = 20,
+        now: Date = Date()
+    ) -> Date {
+        let lastAttempt = service.lastAttemptAt ?? service.lastUpdated ?? .distantPast
+        let standardDue = lastAttempt.addingTimeInterval(standardInterval)
+
+        var earliestResetDue: Date?
+        for reset in service.knownResets {
+            let candidate: Date?
+            if reset > now {
+                candidate = reset.addingTimeInterval(postResetDelay)
+            } else if reset > now.addingTimeInterval(-resetConfirmWindow),
+                      lastAttempt < reset.addingTimeInterval(resetRetryLead) {
+                candidate = max(
+                    lastAttempt.addingTimeInterval(resetRetrySpacing),
+                    reset.addingTimeInterval(postResetDelay)
+                )
+            } else {
+                candidate = nil
+            }
+
+            if let candidate, earliestResetDue.map({ candidate < $0 }) ?? true {
+                earliestResetDue = candidate
+            }
+        }
+
+        if let earliestResetDue {
+            return min(standardDue, earliestResetDue)
+        }
+        return standardDue
+    }
+
+    static func isDue(
+        _ service: ProviderRefreshSnapshot,
+        standardInterval: TimeInterval,
+        tolerance: TimeInterval = 5,
+        now: Date = Date()
+    ) -> Bool {
+        nextDueDate(for: service, standardInterval: standardInterval, now: now) <= now.addingTimeInterval(tolerance)
+    }
+
+    static func shouldRefreshOnOpen(
+        _ service: ProviderRefreshSnapshot,
+        maxAge: TimeInterval = 15,
+        postResetConfirmWindow: TimeInterval = 45,
+        now: Date = Date()
+    ) -> Bool {
+        if service.lastAttemptFailed {
+            return true
+        }
+        guard let lastAttempt = service.lastAttemptAt ?? service.lastUpdated else {
+            return true
+        }
+        if now.timeIntervalSince(lastAttempt) >= maxAge {
+            return true
+        }
+        if let lastActivity = service.lastActivityAt, lastActivity > lastAttempt {
+            return true
+        }
+        if service.knownResets.contains(where: { $0 <= now && lastAttempt < $0.addingTimeInterval(postResetConfirmWindow) }) {
+            return true
+        }
+        return false
+    }
+}
+
+enum ThresholdNotificationPolicy {
+    struct Evaluation: Equatable {
+        var notifyLevel: Int?
+        var updatedNotifiedLevel: Int?
+        var didRearm: Bool
+    }
+
+    static func crossedLevel(remaining: Int, thresholds: [Int]) -> Int? {
+        thresholds.filter { remaining <= $0 }.min()
+    }
+
+    static func evaluate(
+        remaining: Int,
+        previousNotifiedLevel: Int?,
+        thresholds: [Int],
+        rearmMargin: Int = 5
+    ) -> Evaluation {
+        let level = crossedLevel(remaining: remaining, thresholds: thresholds)
+        var effectivePrevious = previousNotifiedLevel
+        var didRearm = false
+
+        if let previous = previousNotifiedLevel, remaining >= previous + rearmMargin {
+            effectivePrevious = level
+            didRearm = true
+        }
+
+        if let level, effectivePrevious.map({ level < $0 }) ?? true {
+            return Evaluation(notifyLevel: level, updatedNotifiedLevel: level, didRearm: didRearm)
+        }
+
+        return Evaluation(notifyLevel: nil, updatedNotifiedLevel: effectivePrevious, didRearm: didRearm)
+    }
+}

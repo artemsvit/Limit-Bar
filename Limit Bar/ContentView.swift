@@ -37,30 +37,6 @@ struct ServiceLimit: Identifiable, Codable, Equatable {
     }
 }
 
-struct LimitBalance: Codable, Equatable {
-    var title: String
-    var remainingPercent: Int
-    var resetsAt: Date
-    /// The CLI gave no reset time, so `resetsAt` is only a guess of when the window
-    /// would end. Claude prints none for a session that has not started yet.
-    var isResetEstimated: Bool? = nil
-
-    var hasKnownReset: Bool { !(isResetEstimated ?? false) }
-
-    /// An untouched window has not started its clock; anything else without a reset
-    /// time is simply not reported.
-    static func unknownResetText(for balance: LimitBalance) -> String {
-        balance.remainingPercent >= 100 ? "Idle · starts on next use" : "Reset time unavailable"
-    }
-    var usedPercent: Int { max(100 - remainingPercent, 0) }
-}
-
-struct CreditBalance: Codable, Equatable {
-    var remaining: String
-    var hasCredits: Bool
-    var unlimited: Bool
-}
-
 enum ConnectionState: String, Codable, Equatable {
     case disconnected
     case connecting
@@ -349,7 +325,7 @@ enum UsageNotificationCenter {
         for service in services where service.isConnected {
             for (kind, balance) in [("Current", service.current), ("Weekly", service.weekly)] {
                 guard let balance,
-                      let level = crossedLevel(remaining: balance.remainingPercent, thresholds: preferences.normalizedThresholds)
+                      let level = ThresholdNotificationPolicy.crossedLevel(remaining: balance.remainingPercent, thresholds: preferences.normalizedThresholds)
                 else { continue }
                 levels[levelKey(service: service.id, kind: kind)] = level
             }
@@ -425,19 +401,39 @@ enum UsageNotificationCenter {
 
         let key = levelKey(service: service, kind: kind)
         let remaining = current.remainingPercent
-        let level = crossedLevel(remaining: remaining, thresholds: thresholds)
         var levels = notifiedLevels()
+        let previousLevel = levels[key]
+        let decision = ThresholdNotificationPolicy.evaluate(
+            remaining: remaining,
+            previousNotifiedLevel: previousLevel,
+            thresholds: thresholds,
+            rearmMargin: rearmMargin
+        )
 
-        if let notified = levels[key], remaining >= notified + rearmMargin {
-            levels[key] = level
+        if decision.didRearm && decision.notifyLevel == nil {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [
+                "limit-bar.usage.\(key)"
+            ])
         }
 
-        if let level, levels[key].map({ level < $0 }) ?? true {
-            deliverNotification(service: service, kind: kind, current: current, level: level, severity: severity(of: level, in: thresholds))
-            levels[key] = level
+        if let updated = decision.updatedNotifiedLevel {
+            levels[key] = updated
+        } else {
+            levels.removeValue(forKey: key)
         }
-
         UserDefaults.standard.set(levels, forKey: notifiedLevelsKey)
+
+        if let level = decision.notifyLevel {
+            deliverNotification(
+                service: service,
+                kind: kind,
+                key: key,
+                current: current,
+                level: level,
+                previousLevel: previousLevel,
+                severity: severity(of: level, in: thresholds)
+            )
+        }
     }
 
     /// Thresholds arrive sorted from least to most severe (early, warn, critical).
@@ -446,15 +442,18 @@ enum UsageNotificationCenter {
         return ThresholdSeverity.allCases[min(index, ThresholdSeverity.allCases.count - 1)]
     }
 
-    /// The most severe threshold the value is at or below, if any.
-    private static func crossedLevel(remaining: Int, thresholds: [Int]) -> Int? {
-        thresholds.filter { remaining <= $0 }.min()
-    }
-
     @MainActor
-    private static func deliverNotification(service: LimitService, kind: String, current: LimitBalance, level: Int, severity: ThresholdSeverity) {
+    private static func deliverNotification(
+        service: LimitService,
+        kind: String,
+        key: String,
+        current: LimitBalance,
+        level: Int,
+        previousLevel: Int?,
+        severity: ThresholdSeverity
+    ) {
         let content = UNMutableNotificationContent()
-        content.title = title(service: service, kind: kind, level: level, severity: severity)
+        content.title = title(service: service, kind: kind, remaining: current.remainingPercent, level: level, severity: severity)
         content.body = body(for: current)
         // The first heads-up is informational; only the later ones make a sound.
         content.sound = severity == .early ? nil : .default
@@ -462,26 +461,41 @@ enum UsageNotificationCenter {
         // Stable per limit, so a newer alert replaces the older one in Notification
         // Center instead of stacking up beside it.
         let request = UNNotificationRequest(
-            identifier: "limit-bar.usage.\(levelKey(service: service, kind: kind))",
+            identifier: "limit-bar.usage.\(key)",
             content: content,
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request) { error in
-            Task { @MainActor in NotificationStatusStore.shared.reportDelivery(error: error) }
-            if let error {
-                NSLog("Usage notification failed: %@", error.localizedDescription)
+            Task { @MainActor in
+                NotificationStatusStore.shared.reportDelivery(error: error)
+                if let error {
+                    NSLog("Usage notification failed: %@", error.localizedDescription)
+                    // Roll back the remembered level if delivery failed so the user does not lose the alert.
+                    var levels = notifiedLevels()
+                    if levels[key] == level {
+                        if let previousLevel {
+                            levels[key] = previousLevel
+                        } else {
+                            levels.removeValue(forKey: key)
+                        }
+                        UserDefaults.standard.set(levels, forKey: notifiedLevelsKey)
+                    }
+                }
             }
         }
     }
 
     /// "Low" undersells 10% left and oversells 50%, so the wording follows the
     /// threshold the user set rather than one fixed phrase.
-    private static func title(service: LimitService, kind: String, level: Int, severity: ThresholdSeverity) -> String {
+    private static func title(service: LimitService, kind: String, remaining: Int, level: Int, severity: ThresholdSeverity) -> String {
         let limit = "\(service.shortName) \(kind == "Current" ? "session" : "weekly") limit"
         switch severity {
-        case .early: return "\(limit) is below \(level)%"
-        case .warn: return "\(limit) is running low"
-        case .critical: return "\(limit) is almost used up"
+        case .early:
+            return remaining < level ? "\(limit) is below \(level)%" : "\(limit) reached \(remaining)%"
+        case .warn:
+            return "\(limit) is running low"
+        case .critical:
+            return remaining <= 0 ? "\(limit) is exhausted" : "\(limit) is almost used up"
         }
     }
 
@@ -659,19 +673,26 @@ final class LimitStore: ObservableObject {
         refreshConnected(showLoading: false, presentErrors: false)
     }
 
-    /// Refreshes only when the newest data is older than `maxAge`, so repeatedly opening
-    /// the popover does not relaunch the provider CLIs each time.
-    func refreshIfStale(maxAge: TimeInterval) {
-        let connected = activeServices.filter(\.isConnected)
-        guard !connected.isEmpty else { return }
-
-        let isStale = connected.contains { service in
-            guard let attempted = service.lastAttemptAt ?? service.lastUpdated else { return true }
-            return Date().timeIntervalSince(attempted) >= maxAge
+    /// Quiet refresh of a specific subset of connected providers.
+    func refreshInBackground(_ targets: [LimitService]) {
+        for service in targets where activeServices.contains(where: { $0.id == service && $0.isConnected }) {
+            connect(service, showLoading: false, presentErrors: false)
         }
+    }
 
-        guard isStale else { return }
-        refreshInBackground()
+    /// Refreshes only connected providers whose data is older than `maxAge`, so repeatedly
+    /// opening the popover does not relaunch healthy CLIs unnecessarily.
+    func refreshIfStale(maxAge: TimeInterval) {
+        let stale = activeServices
+            .filter(\.isConnected)
+            .filter { service in
+                guard let attempted = service.lastAttemptAt ?? service.lastUpdated else { return true }
+                return Date().timeIntervalSince(attempted) >= maxAge
+            }
+            .map(\.id)
+
+        guard !stale.isEmpty else { return }
+        refreshInBackground(stale)
     }
 
     private func refreshConnected(showLoading: Bool, presentErrors: Bool) {
@@ -722,7 +743,8 @@ final class LimitStore: ObservableObject {
 
     private func apply(_ snapshot: ProviderSnapshot, to service: LimitService) {
         guard let index = services.firstIndex(where: { $0.id == service }) else { return }
-        if !isPreview, services[index].accountEmail != snapshot.accountEmail {
+        if !isPreview,
+           services[index].accountEmail != snapshot.accountEmail || services[index].planName != snapshot.planName {
             UsageNotificationCenter.clearRecoveryState(for: service)
         }
         services[index].state = .connected
@@ -773,21 +795,25 @@ final class LimitStore: ObservableObject {
 /// keeps the menu bar current while you work, without polling faster when idle.
 @MainActor
 final class RefreshCoordinator {
-    /// Data younger than this is fresh enough to show without relaunching the CLIs.
-    private let popoverMaxAge: TimeInterval = 30
+    /// Data younger than this is fresh enough on popover open unless disk activity happened since.
+    private let popoverMaxAge: TimeInterval = 15
     /// Balances change at a reset boundary, so look shortly after one.
     private let postResetDelay: TimeInterval = 15
     /// While a provider is in use, re-read its limits at most this often.
-    private let activeRefreshInterval: TimeInterval = 45
+    private let activeRefreshInterval: TimeInterval = 30
     /// Let a burst of session writes settle, and the provider's server account for the
     /// request, before reading.
     private let activitySettleDelay: TimeInterval = 8
+    /// Floor for background timer scheduling so rapid updates do not spin.
+    private let minimumTimerDelay: TimeInterval = 5
 
     private unowned let store: LimitStore
     private let refreshPreferences = RefreshPreferencesStore.shared
-    private var timer: Timer?
+    private var timer: DispatchSourceTimer?
+    private var backgroundActivity: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
     private var isAsleep = false
+    private var lastActivityAt: [LimitService: Date] = [:]
     private var pendingActivityRefresh: [LimitService: DispatchWorkItem] = [:]
     private lazy var activityMonitor = ProviderActivityMonitor { [weak self] service in
         self?.activityDetected(for: service)
@@ -795,6 +821,13 @@ final class RefreshCoordinator {
 
     init(store: LimitStore) {
         self.store = store
+    }
+
+    deinit {
+        timer?.cancel()
+        if let backgroundActivity {
+            ProcessInfo.processInfo.endActivity(backgroundActivity)
+        }
     }
 
     func start() {
@@ -812,10 +845,16 @@ final class RefreshCoordinator {
         workspace.publisher(for: NSWorkspace.didWakeNotification)
             .sink { [weak self] _ in self?.handleWake() }
             .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.screensDidWakeNotification)
+            .sink { [weak self] _ in self?.handleWake() }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
+            .sink { [weak self] _ in self?.handleWake() }
+            .store(in: &cancellables)
 
         activityMonitor.start()
 
-        // Initial refresh shortly after launch so the menu bar displays up-to-date numbers
+        // Initial refresh shortly after launch so the menu bar displays up-to-date numbers.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, !self.isAsleep else { return }
             self.store.refreshIfStale(maxAge: self.popoverMaxAge)
@@ -824,9 +863,23 @@ final class RefreshCoordinator {
         reschedule()
     }
 
-    /// The user opened the popover: show them something current.
+    /// The user opened the popover: refresh any provider that is stale, had CLI activity
+    /// after its last probe, failed its last background refresh, or just crossed a reset.
     func popoverWillShow() {
-        store.refreshIfStale(maxAge: popoverMaxAge)
+        let now = Date()
+        let dueOnOpen = store.activeServices
+            .filter(\.isConnected)
+            .filter { service in
+                RefreshPolicy.shouldRefreshOnOpen(
+                    snapshot(for: service),
+                    maxAge: popoverMaxAge,
+                    now: now
+                )
+            }
+            .map(\.id)
+
+        guard !dueOnOpen.isEmpty else { return }
+        store.refreshInBackground(dueOnOpen)
     }
 
     // MARK: - Activity
@@ -834,9 +887,11 @@ final class RefreshCoordinator {
     /// Throttled rather than debounced: during a long session the writes never pause,
     /// and a debounce would hold the refresh back until the session ended.
     private func activityDetected(for service: LimitService) {
-        // A provider whose last refresh failed is left to the regular schedule and the
-        // refresh button: retrying it on every burst of session writes would only
-        // relaunch a CLI that is already known to be failing.
+        lastActivityAt[service] = Date()
+
+        // A provider whose last refresh failed is left to the regular schedule, popover open,
+        // and reconnect button: retrying it on every burst of session writes would relaunch
+        // a CLI that is already known to be failing.
         guard !isAsleep, pendingActivityRefresh[service] == nil,
               let limit = store.activeServices.first(where: { $0.id == service }),
               limit.isConnected, !(limit.lastAttemptFailed ?? false) else { return }
@@ -857,49 +912,88 @@ final class RefreshCoordinator {
     // MARK: - Scheduling
 
     func reschedule() {
-        timer?.invalidate()
+        timer?.cancel()
         timer = nil
 
         // Background polling feeds the menu bar status item and usage notifications.
         // It runs whenever the Mac is awake and at least one provider is connected.
-        guard !isAsleep, store.connectedCount > 0 else { return }
+        let connected = store.activeServices.filter(\.isConnected)
+        guard !isAsleep, !connected.isEmpty else {
+            endBackgroundActivity()
+            return
+        }
 
-        let delay = nextDelay()
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+        beginBackgroundActivityIfNeeded()
+
+        let now = Date()
+        let standard = TimeInterval(refreshPreferences.interval.rawValue)
+        let earliestDue = connected
+            .map { RefreshPolicy.nextDueDate(for: snapshot(for: $0), standardInterval: standard, postResetDelay: postResetDelay, now: now) }
+            .min() ?? now.addingTimeInterval(standard)
+
+        let delay = max(earliestDue.timeIntervalSince(now), minimumTimerDelay)
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        source.schedule(deadline: .now() + delay, leeway: .seconds(2))
+        source.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
                 self?.tick()
             }
         }
-        timer.tolerance = min(15, delay * 0.1)
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-    }
-
-    private func nextDelay() -> TimeInterval {
-        let standard = TimeInterval(refreshPreferences.interval.rawValue)
-
-        // If a window resets before the next ordinary tick, wait for the reset instead:
-        // that is the moment the numbers actually move.
-        guard let nextReset = store.nextReset else { return standard }
-
-        let untilReset = nextReset.timeIntervalSinceNow + postResetDelay
-        guard untilReset > 0, untilReset < standard else { return standard }
-        return max(untilReset, 10)
+        source.resume()
+        self.timer = source
     }
 
     private func tick() {
-        store.refreshInBackground()
+        let now = Date()
+        let standard = TimeInterval(refreshPreferences.interval.rawValue)
+        let due = store.activeServices
+            .filter(\.isConnected)
+            .filter { RefreshPolicy.isDue(snapshot(for: $0), standardInterval: standard, tolerance: 5, now: now) }
+            .map(\.id)
+
+        if !due.isEmpty {
+            store.refreshInBackground(due)
+        }
         reschedule()
+    }
+
+    private func snapshot(for service: ServiceLimit) -> ProviderRefreshSnapshot {
+        let resets = [service.current, service.weekly]
+            .compactMap { $0 }
+            .filter(\.hasKnownReset)
+            .map(\.resetsAt)
+        return ProviderRefreshSnapshot(
+            lastAttemptAt: service.lastAttemptAt,
+            lastUpdated: service.lastUpdated,
+            lastActivityAt: lastActivityAt[service.id],
+            lastAttemptFailed: service.lastAttemptFailed ?? false,
+            knownResets: resets
+        )
+    }
+
+    private func beginBackgroundActivityIfNeeded() {
+        guard backgroundActivity == nil else { return }
+        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
+            reason: "Refresh AI usage limits and trigger threshold alerts"
+        )
+    }
+
+    private func endBackgroundActivity() {
+        guard let backgroundActivity else { return }
+        ProcessInfo.processInfo.endActivity(backgroundActivity)
+        self.backgroundActivity = nil
     }
 
     // MARK: - Sleep
 
     private func handleSleep() {
         isAsleep = true
-        timer?.invalidate()
+        timer?.cancel()
         timer = nil
         pendingActivityRefresh.values.forEach { $0.cancel() }
         pendingActivityRefresh.removeAll()
+        endBackgroundActivity()
     }
 
     private func handleWake() {
@@ -913,9 +1007,9 @@ final class RefreshCoordinator {
 /// keeps its session history in.
 ///
 /// Only files a real session writes are counted. Limit Bar's own probes write to
-/// some of these folders too (`claude --print` records a session for its working
-/// directory, `agy` logs every run), and counting those would make every refresh
-/// trigger the next one.
+/// some of these folders too (`claude --print` without `--no-session-persistence`
+/// records a session, `codex app-server` touches `logs_2.sqlite`/`state_5.sqlite`,
+/// `agy` logs every run), and counting those would make every refresh trigger the next one.
 final class ProviderActivityMonitor {
     private struct Source {
         let service: LimitService
@@ -931,7 +1025,7 @@ final class ProviderActivityMonitor {
         self.onActivity = onActivity
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let antigravitySession: (String) -> Bool = { path in
-            ["/brain/", "/conversations/", "/implicit/"].contains { path.contains($0) }
+            ["/brain/", "/conversations/", "/implicit/", "/conversation_summaries.db"].contains { path.contains($0) }
         }
         sources = [
             Source(service: .claude, root: home + "/.claude/projects/") { path in
@@ -939,7 +1033,11 @@ final class ProviderActivityMonitor {
                 // directory, e.g. "-Users-me-Library-Application-Support-LimitBar-Probe".
                 path.hasSuffix(".jsonl") && !path.contains("-Library-Application-Support-")
             },
-            Source(service: .codex, root: home + "/.codex/sessions/") { $0.hasSuffix(".jsonl") },
+            Source(service: .codex, root: home + "/.codex/") { path in
+                (path.contains("/sessions/") && path.hasSuffix(".jsonl"))
+                    || path.contains("/sqlite/codex.db")
+                    || path.contains("/thread-writer-locks/")
+            },
             Source(service: .antigravity, root: home + "/.gemini/antigravity/", counts: antigravitySession),
             Source(service: .antigravity, root: home + "/.gemini/antigravity-cli/", counts: antigravitySession)
         ]
@@ -1007,14 +1105,6 @@ extension ServiceLimit {
     }
 }
 
-struct ProviderSnapshot: Equatable {
-    var current: LimitBalance?
-    var weekly: LimitBalance?
-    var credits: CreditBalance?
-    var accountEmail: String?
-    var planName: String?
-}
-
 enum ProviderConnector {
     static func fetch(_ service: LimitService) async throws -> ProviderSnapshot {
         switch service {
@@ -1050,10 +1140,10 @@ struct CodexCLIConnector {
         )
 
         guard result.status == 0 || !result.stdout.isEmpty else {
-            throw ConnectorError.message(cleanError(result.stderr, fallback: "Codex CLI did not return usage data. Make sure Codex is installed and signed in."))
+            throw ConnectorError.message(ProviderParsing.cleanError(result.stderr, fallback: "Codex CLI did not return usage data. Make sure Codex is installed and signed in."))
         }
 
-        return try parseRPC(stdout: result.stdout)
+        return try CodexRPCParser.parseRPC(stdout: result.stdout)
     }
 
     private static func rpcScript() -> String {
@@ -1070,124 +1160,104 @@ struct CodexCLIConnector {
         } | codex -s read-only -a never app-server
         """
     }
-
-    private static func parseRPC(stdout: String) throws -> ProviderSnapshot {
-        var primary: LimitBalance?
-        var secondary: LimitBalance?
-        var credits: CreditBalance?
-        var email: String?
-        var plan: String?
-
-        for line in stdout.split(whereSeparator: \.isNewline) {
-            guard let data = String(line).data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let id = json["id"] as? Int,
-                  let result = json["result"] as? [String: Any] else { continue }
-
-            if id == 2, let rateLimits = result["rateLimits"] as? [String: Any] {
-                primary = makeBalance(
-                    title: "Session",
-                    dictionary: rateLimits["primary"] as? [String: Any]
-                )
-                secondary = makeBalance(
-                    title: "Weekly",
-                    dictionary: rateLimits["secondary"] as? [String: Any]
-                )
-                credits = makeCredits(dictionary: rateLimits["credits"] as? [String: Any])
-                if plan == nil {
-                    plan = normalizePlan(rateLimits["planType"] as? String)
-                }
-            }
-
-            if id == 3 {
-                let account = result["account"] as? [String: Any] ?? result
-                email = (account["email"] as? String) ?? email
-                plan = normalizePlan((account["planType"] as? String) ?? (account["plan_type"] as? String)) ?? plan
-            }
-        }
-
-        guard primary != nil || secondary != nil else {
-            throw ConnectorError.message("Could not parse Codex rate limits. Try updating the Codex CLI.")
-        }
-
-        return ProviderSnapshot(current: primary, weekly: secondary, credits: credits, accountEmail: email, planName: plan)
-    }
-
-    private static func makeBalance(title: String, dictionary: [String: Any]?) -> LimitBalance? {
-        guard let dictionary,
-              let used = number(dictionary["usedPercent"]),
-              let reset = number(dictionary["resetsAt"]) else { return nil }
-
-        return LimitBalance(
-            title: title,
-            remainingPercent: clampPercent(100 - Int(used.rounded())),
-            resetsAt: Date(timeIntervalSince1970: reset)
-        )
-    }
-
-    private static func makeCredits(dictionary: [String: Any]?) -> CreditBalance? {
-        guard let dictionary else { return nil }
-        let balance = (dictionary["balance"] as? String) ?? number(dictionary["balance"]).map { String(Int($0)) } ?? "0"
-        let hasCredits = dictionary["hasCredits"] as? Bool ?? false
-        let unlimited = dictionary["unlimited"] as? Bool ?? false
-        return CreditBalance(remaining: balance, hasCredits: hasCredits, unlimited: unlimited)
-    }
-
-    private static func normalizePlan(_ raw: String?) -> String? {
-        guard let raw, !raw.isEmpty else { return nil }
-        return raw
-            .replacingOccurrences(of: "_", with: " ")
-            .split(separator: " ")
-            .map { word in
-                word.prefix(1).uppercased() + word.dropFirst()
-            }
-            .joined(separator: " ")
-    }
 }
 
 struct ClaudeCLIConnector {
     static func fetch() async throws -> ProviderSnapshot {
-        // Fast path: headless `/usage` takes ~3s and avoids spinning up a heavy pty/TUI session.
-        // Limits in its output already prove the CLI is signed in to a subscription,
-        // so `claude auth status` - a second Node process on every refresh - only runs
-        // when they are missing, to explain why.
-        let printed = await fetchPrintUsage()
-        if let snapshot = printed.snapshot {
+        // Run auth status concurrently with `/usage` so we get account email and plan
+        // tier without adding wall-clock delay on top of the ~3s `/usage` call.
+        async let authTask = fetchAuthStatus()
+        async let printTask = fetchPrintUsage()
+
+        let auth = await authTask
+        let printed = await printTask
+
+        if var snapshot = printed.snapshot {
+            snapshot.accountEmail = snapshot.accountEmail ?? auth?.email
+            if let planName = auth?.planName {
+                snapshot.planName = planName
+            }
             return snapshot
         }
 
-        try await ensureLoggedIn()
+        if auth?.isLoggedIn == false || printed.reportedLoggedOut {
+            throw ConnectorError.message("Claude Code is not logged in for CLI access. Run `claude auth login` in Terminal, finish the browser login, then retry.")
+        }
 
-        if printed.reportedLoggedOut {
-            throw ConnectorError.message("Claude Code is not logged in. Open Claude Code and run `/login`, then retry.")
+        if auth?.isFirstParty == false {
+            throw ConnectorError.message("Claude Code is connected through an API or cloud provider account. Claude.ai 5-hour and weekly subscription limits are only available for first-party Claude.ai subscriptions.")
         }
 
         // Fallback: if headless print did not expose subscription limits, probe status line
-        if let statusLineSnapshot = try await fetchStatusLineUsage() {
+        if let statusLineSnapshot = try await fetchStatusLineUsage(accountEmail: auth?.email, planName: auth?.planName) {
             return statusLineSnapshot
         }
 
         throw ConnectorError.message("Claude Code did not expose 5-hour or weekly usage limits in a recognized format.")
     }
 
-    private static func fetchPrintUsage() async -> (snapshot: ProviderSnapshot?, reportedLoggedOut: Bool) {
+    private static func fetchAuthStatus() async -> ClaudeUsageParser.AuthStatus? {
         guard let result = try? await ProcessRunner.run(
+            executable: "/usr/bin/env",
+            arguments: ["claude", "auth", "status"],
+            input: nil,
+            timeout: 8
+        ) else {
+            return nil
+        }
+
+        let output = [result.stdout, result.stderr].joined(separator: "\n")
+        return ClaudeUsageParser.parseAuthStatus(output)
+    }
+
+    private static func fetchPrintUsage() async -> (snapshot: ProviderSnapshot?, reportedLoggedOut: Bool) {
+        let modernArgs = [
+            "claude",
+            "--safe-mode",
+            "--print",
+            "--output-format", "json",
+            "--no-session-persistence",
+            "/usage"
+        ]
+
+        if let result = try? await ProcessRunner.run(
+            executable: "/usr/bin/env",
+            arguments: modernArgs,
+            input: nil,
+            timeout: 12
+        ) {
+            let output = [result.stdout, result.stderr].joined(separator: "\n")
+            if isLoggedOutText(output) {
+                return (nil, true)
+            }
+            if result.status == 0, let snapshot = try? ClaudeUsageParser.parseUsage(result.stdout) {
+                return (snapshot, false)
+            }
+        }
+
+        // Fallback for older Claude Code CLI builds without `--safe-mode` or `--no-session-persistence`.
+        guard let fallback = try? await ProcessRunner.run(
             executable: "/usr/bin/env",
             arguments: ["claude", "--print", "/usage"],
             input: nil,
-            timeout: 10
+            timeout: 12
         ) else {
             return (nil, false)
         }
 
-        let output = [result.stdout, result.stderr].joined(separator: "\n")
-        if output.localizedCaseInsensitiveContains("not logged in") || output.localizedCaseInsensitiveContains("please run /login") {
+        let output = [fallback.stdout, fallback.stderr].joined(separator: "\n")
+        if isLoggedOutText(output) {
             return (nil, true)
         }
-        return (try? parseUsage(output), false)
+        return (try? ClaudeUsageParser.parseUsage(output), false)
     }
 
-    private static func fetchStatusLineUsage() async throws -> ProviderSnapshot? {
+    private static func isLoggedOutText(_ output: String) -> Bool {
+        output.localizedCaseInsensitiveContains("not logged in")
+            || output.localizedCaseInsensitiveContains("please run /login")
+    }
+
+    private static func fetchStatusLineUsage(accountEmail: String?, planName: String?) async throws -> ProviderSnapshot? {
         let fileManager = FileManager.default
         let tempDirectory = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("limitbar-claude-\(UUID().uuidString)", isDirectory: true)
@@ -1237,174 +1307,7 @@ struct ClaudeCLIConnector {
             return nil
         }
 
-        return try parseStatusLine(raw)
-    }
-
-    private static func ensureLoggedIn() async throws {
-        let result = try await ProcessRunner.run(
-            executable: "/usr/bin/env",
-            arguments: ["claude", "auth", "status"],
-            input: nil,
-            timeout: 8
-        )
-
-        let output = [result.stdout, result.stderr].joined(separator: "\n")
-        if output.localizedCaseInsensitiveContains(#""loggedIn": false"#) ||
-            output.localizedCaseInsensitiveContains("\"authMethod\": \"none\"") ||
-            output.localizedCaseInsensitiveContains("not logged in") {
-            throw ConnectorError.message("Claude Code is not logged in for CLI access. Run `claude auth login` in Terminal, finish the browser login, then retry.")
-        }
-
-        if let data = output.data(using: .utf8),
-           let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let provider = status["apiProvider"] as? String,
-           provider.localizedCaseInsensitiveCompare("firstParty") != .orderedSame {
-            throw ConnectorError.message("Claude Code is connected through an API or cloud provider account. Claude.ai 5-hour and weekly subscription limits are only available for first-party Claude.ai subscriptions.")
-        }
-    }
-
-    private static func parseStatusLine(_ output: String) throws -> ProviderSnapshot? {
-        guard let data = output.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rateLimits = json["rate_limits"] as? [String: Any] else {
-            return nil
-        }
-
-        let current = makeStatusLineBalance(
-            title: "5 hour usage limit",
-            dictionary: rateLimits["five_hour"] as? [String: Any],
-            fallbackReset: Date().addingTimeInterval(5 * 60 * 60)
-        )
-        let weekly = makeStatusLineBalance(
-            title: "Weekly usage limit",
-            dictionary: rateLimits["seven_day"] as? [String: Any],
-            fallbackReset: Date().addingTimeInterval(7 * 24 * 60 * 60)
-        )
-
-        // Some Claude Code builds expose the model-specific weekly bucket while
-        // the aggregate seven-day bucket is unavailable. It is still a useful,
-        // server-provided subscription limit, so show it instead of reporting
-        // that Claude is disconnected.
-        let weeklyFallback = weekly == nil
-            ? makeStatusLineBalance(
-                title: "Weekly Sonnet usage limit",
-                dictionary: rateLimits["seven_day_sonnet"] as? [String: Any],
-                fallbackReset: Date().addingTimeInterval(7 * 24 * 60 * 60)
-            )
-            : nil
-
-        guard current != nil || weekly != nil || weeklyFallback != nil else { return nil }
-        return ProviderSnapshot(current: current, weekly: weekly ?? weeklyFallback, credits: nil, accountEmail: nil, planName: "Claude")
-    }
-
-    private static func makeStatusLineBalance(title: String, dictionary: [String: Any]?, fallbackReset: Date) -> LimitBalance? {
-        guard let dictionary,
-              let used = number(dictionary["used_percentage"] ?? dictionary["usedPercent"] ?? dictionary["utilization"]) else { return nil }
-
-        let reportedReset = date(dictionary["resets_at"] ?? dictionary["resetsAt"])
-        let usedPercentage = used <= 1 ? used * 100 : used
-        return LimitBalance(
-            title: title,
-            remainingPercent: clampPercent(100 - Int(usedPercentage.rounded())),
-            resetsAt: reportedReset ?? fallbackReset,
-            isResetEstimated: reportedReset == nil
-        )
-    }
-
-    private static func parseUsage(_ output: String) throws -> ProviderSnapshot {
-        let clean = output.strippingANSI()
-
-        if let snapshot = parseUsageLines(clean) {
-            return snapshot
-        }
-
-        let percents = clean.matches(pattern: #"([0-9]{1,3})\s*%\s*(?:remaining|left|available|used)?"#)
-            .compactMap { Int($0) }
-            .map(clampPercent)
-
-        let dates = clean.extractResetDates()
-        if percents.count >= 2 {
-            return ProviderSnapshot(
-                current: LimitBalance(title: "5 hour usage limit", remainingPercent: normalizeClaudePercent(percents[0], clean), resetsAt: dates.first ?? Date().addingTimeInterval(5 * 60 * 60)),
-                weekly: LimitBalance(title: "Weekly usage limit", remainingPercent: normalizeClaudePercent(percents[1], clean), resetsAt: dates.dropFirst().first ?? Date().addingTimeInterval(7 * 24 * 60 * 60)),
-                credits: nil,
-                accountEmail: nil,
-                planName: "Claude"
-            )
-        }
-
-        if isClaudeSessionUsageSummary(clean) {
-            throw ConnectorError.message("Claude Code is connected, but this account only exposed session/API usage, not 5-hour and weekly subscription limits. Limit Bar can read Claude limits when Claude Code provides `rate_limits` through its status line.")
-        }
-
-        throw ConnectorError.message("Claude Code did not expose 5-hour or weekly usage limits in a recognized format.")
-    }
-
-    /// Reads each limit from its own line, e.g.
-    /// "Current session: 2% used · resets Sep 25 at 3:49pm (Europe/Kiev)".
-    ///
-    /// Pairing every percentage in the output with every reset date in order went
-    /// wrong in two ways, verified against claude 2.1.281: an idle session prints no
-    /// reset at all, so the session borrowed the weekly reset and the weekly limit
-    /// fell back to a guessed "now + 7 days" that moved on every refresh; and the
-    /// usage breakdown printed below the limits adds more, unrelated percentages.
-    private static func parseUsageLines(_ text: String) -> ProviderSnapshot? {
-        var current: LimitBalance?
-        var weekly: LimitBalance?
-        var modelWeekly: LimitBalance?
-
-        for line in text.split(whereSeparator: \.isNewline).map(String.init) {
-            let lower = line.lowercased()
-            guard let match = line.matches(pattern: #"([0-9]{1,3})\s*%\s*(?:used|left|remaining)"#).first,
-                  let value = Int(match) else { continue }
-
-            let percent = clampPercent(value)
-            let remaining = lower.contains("% used") ? clampPercent(100 - percent) : percent
-            let reset = line.extractResetDates().first
-
-            if lower.contains("session") || lower.contains("5-hour") || lower.contains("5 hour") {
-                current = current ?? LimitBalance(
-                    title: "5 hour usage limit",
-                    remainingPercent: remaining,
-                    resetsAt: reset ?? Date().addingTimeInterval(5 * 60 * 60),
-                    isResetEstimated: reset == nil
-                )
-            } else if lower.contains("week") {
-                let balance = LimitBalance(
-                    title: "Weekly usage limit",
-                    remainingPercent: remaining,
-                    resetsAt: reset ?? Date().addingTimeInterval(7 * 24 * 60 * 60),
-                    isResetEstimated: reset == nil
-                )
-                // "Current week (all models)" is the account-wide cap; per-model weekly
-                // buckets are only a fallback when it is missing.
-                if lower.contains("sonnet") || lower.contains("opus") {
-                    modelWeekly = modelWeekly ?? balance
-                } else {
-                    weekly = weekly ?? balance
-                }
-            }
-        }
-
-        guard current != nil || weekly != nil || modelWeekly != nil else { return nil }
-        return ProviderSnapshot(current: current, weekly: weekly ?? modelWeekly, credits: nil, accountEmail: nil, planName: "Claude")
-    }
-
-    private static func normalizeClaudePercent(_ value: Int, _ text: String) -> Int {
-        let lower = text.lowercased()
-        if lower.contains("% used") || lower.contains("utilization") {
-            return clampPercent(100 - value)
-        }
-        return value
-    }
-
-    private static func isClaudeSessionUsageSummary(_ output: String) -> Bool {
-        let lower = output.lowercased()
-        return lower.contains("total cost:") &&
-            lower.contains("total duration") &&
-            lower.contains("usage:") &&
-            lower.contains("input") &&
-            lower.contains("output")
+        return ClaudeUsageParser.parseStatusLine(raw, accountEmail: accountEmail, planName: planName)
     }
 }
 
@@ -1429,70 +1332,70 @@ struct GeminiCLIConnector {
 
         throw ConnectorError.message("Gemini CLI not found. Install and authenticate Gemini CLI, then retry.")
     }
-
-    private static func parseUsage(_ output: String) throws -> ProviderSnapshot {
-        let clean = output.strippingANSI()
-        let percents = clean.matches(pattern: #"([0-9]{1,3})\s*%\s*(?:remaining|left|available|used)?"#)
-            .compactMap { Int($0) }
-            .map(clampPercent)
-
-        guard !percents.isEmpty else {
-            throw ConnectorError.message("Gemini CLI did not expose usage data in a recognized format.")
-        }
-
-        let dates = clean.extractResetDates()
-        return ProviderSnapshot(
-            current: LimitBalance(title: "Session", remainingPercent: normalizePercent(percents[0], clean), resetsAt: dates.first ?? Date().addingTimeInterval(24 * 60 * 60)),
-            weekly: percents.count > 1 ? LimitBalance(title: "Weekly", remainingPercent: normalizePercent(percents[1], clean), resetsAt: dates.dropFirst().first ?? Date().addingTimeInterval(7 * 24 * 60 * 60)) : nil,
-            credits: nil,
-            accountEmail: nil,
-            planName: nil
-        )
-    }
-
-    private static func isUnauthenticated(_ output: String) -> Bool {
-        let clean = output.strippingANSI().lowercased()
-        return clean.contains("not authenticated") ||
-            clean.contains("not logged in") ||
-            clean.contains("not logged") ||
-            clean.contains("please login") ||
-            clean.contains("please log in") ||
-            clean.contains("run `gemini auth login`") ||
-            clean.contains("run gemini auth login") ||
-            clean.contains("unauthorized") ||
-            clean.contains("401")
-    }
-
-    private static func isRateLimited(_ output: String) -> Bool {
-        let clean = output.strippingANSI().lowercased()
-        return clean.contains("rate limit") ||
-            clean.contains("ratelimit") ||
-            clean.contains("resource has been exhausted") ||
-            clean.contains("quota") ||
-            clean.contains("status 429") ||
-            clean.contains("too many requests") ||
-            clean.contains("ratelimitexceeded")
-    }
-
-    private static func normalizePercent(_ value: Int, _ text: String) -> Int {
-        if text.localizedCaseInsensitiveContains("% used") {
-            return clampPercent(100 - value)
-        }
-        return value
-    }
-
-    private static var trustedWorkspaceEnvironment: [String: String] {
-        ["GEMINI_CLI_TRUST_WORKSPACE": "true"]
-    }
 }
 
 struct AntigravityCLIConnector {
     static func fetch() async throws -> ProviderSnapshot {
         let binary = try await resolveBinary()
-        let result = try await ProcessRunner.run(
-            executable: "/usr/bin/env",
+
+        // Run `agy usage --json` and `agy login --status` concurrently.
+        // `agy usage --json` avoids `--print` session overhead and permission-rule warnings on stderr.
+        async let authTask = fetchLoginStatus(binary: binary)
+        async let usageTask = fetchUsageOutput(binary: binary)
+
+        let authStatus = await authTask
+        let result = await usageTask
+        let email = authStatus.email ?? latestAuthenticatedEmail()
+
+        // Parse stdout separately from stderr: CLI warnings on stderr (e.g. invalid config rules)
+        // must never invalidate JSON quota payloads on stdout.
+        if result.status == 0,
+           let snapshot = try? AntigravityUsageParser.parseUsage(result.stdout, accountEmail: email) {
+            return snapshot
+        }
+
+        let combinedOutput = [result.stdout, result.stderr].joined(separator: "\n")
+        if AntigravityUsageParser.requiresUpdate(combinedOutput) {
+            throw ConnectorError.message("Antigravity CLI needs an update before limits can be read. Run `agy update`, sign in with Google again if prompted, then retry.")
+        }
+
+        if authStatus.checked && !authStatus.isLoggedIn {
+            throw ConnectorError.message(loginMessage)
+        }
+
+        if AntigravityUsageParser.isUnauthenticated(combinedOutput) {
+            throw ConnectorError.message(loginMessage)
+        }
+
+        guard result.status == 0 else {
+            let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? result.stdout : result.stderr
+            throw ConnectorError.message(ProviderParsing.cleanError(detail, fallback: "Antigravity CLI did not return usage data. Run `agy login` in Terminal, then retry."))
+        }
+
+        return try AntigravityUsageParser.parseUsage(result.stdout, accountEmail: email)
+    }
+
+    private static func fetchUsageOutput(binary: String) async throws -> ProcessRunner.Result {
+        let subcommandResult = try await ProcessRunner.run(
+            executable: binary,
+            arguments: ["usage", "--json"],
+            input: nil,
+            timeout: 20
+        )
+
+        if subcommandResult.status == 0 {
+            return subcommandResult
+        }
+
+        let combined = [subcommandResult.stdout, subcommandResult.stderr].joined(separator: "\n")
+        guard AntigravityUsageParser.isUnsupportedUsageSubcommand(combined) else {
+            return subcommandResult
+        }
+
+        // Fallback for older Antigravity CLI versions prior to `agy usage --json`.
+        return try await ProcessRunner.run(
+            executable: binary,
             arguments: [
-                binary,
                 "--print", "/usage",
                 "--output-format", "json",
                 "--print-timeout", "15s"
@@ -1500,90 +1403,25 @@ struct AntigravityCLIConnector {
             input: nil,
             timeout: 20
         )
-
-        let output = [result.stdout, result.stderr].joined(separator: "\n")
-        // Only report a login problem here. Opening Terminal is left to
-        // `AntigravityAuthPresenter`, which asks first and only after a refresh the
-        // user started: this also runs on the background schedule, and an interactive
-        // `agy` session writes to the folders `ProviderActivityMonitor` watches, so
-        // opening it from here launched a new Terminal window on every retry.
-        guard result.status == 0 || !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ConnectorError.message(loginMessage)
-        }
-
-        // Real quota data wins over keyword matching: the login check looks for loose
-        // phrases such as "401" or "sign in", which a normal response can contain too.
-        if result.status == 0, let snapshot = try? parseUsage(output) {
-            return snapshot
-        }
-
-        if isUnauthenticated(output) {
-            throw ConnectorError.message(loginMessage)
-        }
-
-        guard result.status == 0 else {
-            if requiresUpdate(output) {
-                throw ConnectorError.message("Antigravity CLI needs an update before limits can be read. Run `agy update`, sign in with Google again if prompted, then retry.")
-            }
-            throw ConnectorError.message(cleanError(output, fallback: "Antigravity CLI did not return usage data. Run `agy` in Terminal, complete Google OAuth login, then retry."))
-        }
-
-        return try parseUsage(output)
     }
 
-    private static func parseUsage(_ output: String) throws -> ProviderSnapshot {
-        let clean = output.strippingANSI()
-        guard let data = clean.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let command = root["command"] as? [String: Any],
-              let commandData = command["data"] as? [String: Any],
-              let groups = commandData["groups"] as? [[String: Any]] else {
-            throw ConnectorError.message("Antigravity CLI did not return quota data in a recognized format. Run `agy /usage` in Terminal, then retry.")
+    private static func fetchLoginStatus(binary: String) async -> (checked: Bool, isLoggedIn: Bool, email: String?) {
+        guard let result = try? await ProcessRunner.run(
+            executable: binary,
+            arguments: ["login", "--status"],
+            input: nil,
+            timeout: 6
+        ) else {
+            return (false, true, nil)
         }
 
-        var currentBalances: [LimitBalance] = []
-        var weeklyBalances: [LimitBalance] = []
-
-        for group in groups {
-            guard let buckets = group["buckets"] as? [[String: Any]] else { continue }
-
-            for bucket in buckets {
-                guard let remaining = number(bucket["remaining_fraction"] ?? bucket["remainingFraction"]),
-                      let reset = date(bucket["reset_time"] ?? bucket["resetTime"]) else { continue }
-
-                let name = bucket["name"] as? String ?? "Usage limit"
-                let balance = LimitBalance(
-                    title: name,
-                    remainingPercent: clampPercent(Int((remaining * 100).rounded())),
-                    resetsAt: reset
-                )
-
-                if (bucket["window"] as? String)?.localizedCaseInsensitiveContains("weekly") == true ||
-                    name.localizedCaseInsensitiveContains("weekly") {
-                    weeklyBalances.append(balance)
-                } else if (bucket["window"] as? String)?.localizedCaseInsensitiveContains("5h") == true ||
-                            name.localizedCaseInsensitiveContains("five hour") {
-                    currentBalances.append(balance)
-                }
-            }
+        let combined = [result.stdout, result.stderr].joined(separator: "\n")
+        if AntigravityUsageParser.isUnsupportedUsageSubcommand(combined) {
+            return (false, true, nil)
         }
 
-        guard !currentBalances.isEmpty || !weeklyBalances.isEmpty else {
-            throw ConnectorError.message("Antigravity CLI returned no current or weekly quota buckets. Open Antigravity and run `/usage`, then retry.")
-        }
-
-        return ProviderSnapshot(
-            current: mostConstrained(currentBalances, title: "5-hour limit"),
-            weekly: mostConstrained(weeklyBalances, title: "Weekly limit"),
-            credits: nil,
-            accountEmail: latestAuthenticatedEmail(),
-            planName: nil
-        )
-    }
-
-    private static func mostConstrained(_ balances: [LimitBalance], title: String) -> LimitBalance? {
-        guard let lowest = balances.min(by: { $0.remainingPercent < $1.remainingPercent }) else { return nil }
-        return LimitBalance(title: title, remainingPercent: lowest.remainingPercent, resetsAt: lowest.resetsAt)
+        let email = AntigravityUsageParser.parseLoginEmail(from: combined)
+        return (true, result.status == 0, email)
     }
 
     private static func resolveBinary() async throws -> String {
@@ -1604,33 +1442,11 @@ struct AntigravityCLIConnector {
     }
 
     static func isLoginError(_ output: String) -> Bool {
-        isUnauthenticated(output)
-    }
-
-    private static func isUnauthenticated(_ output: String) -> Bool {
-        let clean = output.strippingANSI().lowercased()
-        return clean.contains("not authenticated") ||
-            clean.contains("not logged in") ||
-            clean.contains("not logged into antigravity") ||
-            clean.contains("please login") ||
-            clean.contains("please log in") ||
-            clean.contains("sign in") ||
-            clean.contains("log in again") ||
-            clean.contains("login with google") ||
-            clean.contains("google account") ||
-            clean.contains("unauthorized") ||
-            clean.contains("401")
-    }
-
-    private static func requiresUpdate(_ output: String) -> Bool {
-        let clean = output.strippingANSI().lowercased()
-        return clean.contains("no longer supported") ||
-            clean.contains("agy update") ||
-            clean.contains("please update")
+        AntigravityUsageParser.isUnauthenticated(output)
     }
 
     private static var loginMessage: String {
-        "Antigravity is not logged in for CLI access. Run `agy` in Terminal, press Enter to open Google OAuth, paste the browser code back into the CLI, then retry Connect."
+        "Antigravity is not logged in for CLI access. Run `agy login` in Terminal, sign in with Google, then retry Connect."
     }
 
     private static func latestAuthenticatedEmail() -> String? {
@@ -1900,157 +1716,9 @@ nonisolated final class ProcessFinishGate: @unchecked Sendable {
     }
 }
 
-enum ConnectorError: LocalizedError {
-    case message(String)
-
-    var errorDescription: String? {
-        switch self {
-        case let .message(message): return message
-        }
-    }
-}
-
-private func number(_ value: Any?) -> Double? {
-    if let value = value as? Double { return value }
-    if let value = value as? Int { return Double(value) }
-    if let value = value as? String { return Double(value) }
-    return nil
-}
-
-private func date(_ value: Any?) -> Date? {
-    if let timestamp = number(value) {
-        return Date(timeIntervalSince1970: timestamp)
-    }
-
-    guard let string = value as? String else { return nil }
-    return ISO8601DateFormatter().date(from: string)
-}
-
-private func clampPercent(_ value: Int) -> Int {
-    min(max(value, 0), 100)
-}
-
-private func cleanError(_ stderr: String, fallback: String) -> String {
-    let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-    let lower = trimmed.lowercased()
-
-    if lower.contains("@openai/codex") &&
-        lower.contains("enoent") &&
-        lower.contains("spawn") {
-        return "Codex CLI is installed, but its native executable is missing. Reinstall or update Codex with `npm install -g @openai/codex@latest`, then retry Connect."
-    }
-
-    return trimmed.isEmpty ? fallback : trimmed
-}
-
 private func openURL(_ string: String) {
     guard let url = URL(string: string) else { return }
     NSWorkspace.shared.open(url)
-}
-
-private extension String {
-    var shellQuoted: String {
-        "'\(replacingOccurrences(of: "'", with: "'\\''"))'"
-    }
-
-    func strippingANSI() -> String {
-        replacingOccurrences(of: #"\u001B\[[0-9;?]*[A-Za-z]"#, with: "", options: .regularExpression)
-    }
-
-    func matches(pattern: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
-        let range = NSRange(startIndex..<endIndex, in: self)
-        return regex.matches(in: self, range: range).compactMap { match in
-            guard match.numberOfRanges > 1, let range = Range(match.range(at: 1), in: self) else { return nil }
-            return String(self[range])
-        }
-    }
-
-    /// Reset times mentioned in CLI prose, in the order they appear in the text -
-    /// callers rely on index 0 being the first-mentioned window (typically the
-    /// session/current limit) and index 1 the second (typically weekly).
-    ///
-    /// Claude Code's plain `/usage` output moved from relative phrasing ("resets
-    /// in 4h") to an absolute wall-clock form ("resets Sep 21 at 12:10pm
-    /// (Europe/Kiev)") at some point after this parser was written; verified live
-    /// against claude 2.1.278, where the relative pattern no longer matches at
-    /// all and the fallback silently guessed a fixed 5h/7d reset instead of the
-    /// real one. Both forms are recognised here since either can appear
-    /// depending on the CLI build.
-    func extractResetDates(now: Date = Date()) -> [Date] {
-        struct Occurrence { let location: Int; let date: Date }
-        var found: [Occurrence] = []
-
-        func addMatches(pattern: String, unit: TimeInterval) {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return }
-            let range = NSRange(startIndex..<endIndex, in: self)
-            for match in regex.matches(in: self, range: range) {
-                guard match.numberOfRanges > 1,
-                      let valueRange = Range(match.range(at: 1), in: self),
-                      let value = Double(self[valueRange]) else { continue }
-                found.append(Occurrence(location: match.range.location, date: now.addingTimeInterval(value * unit)))
-            }
-        }
-
-        addMatches(pattern: #"resets?\s+(?:in\s+)?([0-9]+)\s*h\b"#, unit: 3600)
-        addMatches(pattern: #"resets?\s+(?:in\s+)?([0-9]+)\s*d\b"#, unit: 24 * 3600)
-
-        let absolutePattern = #"resets?\s+([A-Za-z]{3,9})\s+([0-9]{1,2})\s+at\s+([0-9]{1,2})(?::([0-9]{2}))?\s*([ap]m)\s*\(([^)]+)\)"#
-        if let regex = try? NSRegularExpression(pattern: absolutePattern, options: [.caseInsensitive]) {
-            let range = NSRange(startIndex..<endIndex, in: self)
-            for match in regex.matches(in: self, range: range) {
-                guard match.numberOfRanges > 6,
-                      let monthRange = Range(match.range(at: 1), in: self),
-                      let dayRange = Range(match.range(at: 2), in: self),
-                      let hourRange = Range(match.range(at: 3), in: self),
-                      let ampmRange = Range(match.range(at: 5), in: self),
-                      let zoneRange = Range(match.range(at: 6), in: self),
-                      let timeZone = TimeZone(identifier: String(self[zoneRange])),
-                      let day = Int(self[dayRange]),
-                      var hour = Int(self[hourRange])
-                else { continue }
-
-                let minute: Int
-                if match.range(at: 4).location != NSNotFound, let minuteRange = Range(match.range(at: 4), in: self) {
-                    minute = Int(self[minuteRange]) ?? 0
-                } else {
-                    minute = 0
-                }
-
-                let monthFormatter = DateFormatter()
-                monthFormatter.locale = Locale(identifier: "en_US_POSIX")
-                monthFormatter.dateFormat = "MMM"
-                var calendar = Calendar(identifier: .gregorian)
-                calendar.timeZone = timeZone
-                guard let monthDate = monthFormatter.date(from: String(self[monthRange])) else { continue }
-                let month = calendar.component(.month, from: monthDate)
-
-                let isPM = self[ampmRange].lowercased() == "pm"
-                if isPM, hour != 12 { hour += 12 }
-                if !isPM, hour == 12 { hour = 0 }
-
-                var components = DateComponents()
-                components.year = calendar.component(.year, from: now)
-                components.month = month
-                components.day = day
-                components.hour = hour
-                components.minute = minute
-                components.timeZone = timeZone
-
-                guard var date = calendar.date(from: components) else { continue }
-                // A reset time is always ahead of now. Landing more than a few days in
-                // the past means the year rolled over, e.g. "Jan 2" parsed in late
-                // December with no year in the source text to disambiguate.
-                if date < now.addingTimeInterval(-3 * 24 * 3600) {
-                    components.year = (components.year ?? 0) + 1
-                    if let bumped = calendar.date(from: components) { date = bumped }
-                }
-                found.append(Occurrence(location: match.range.location, date: date))
-            }
-        }
-
-        return found.sorted { $0.location < $1.location }.map(\.date)
-    }
 }
 
 struct ContentView: View {
@@ -2085,14 +1753,23 @@ struct HeaderView: View {
                 Image("AppLogo")
                     .resizable()
                     .scaledToFit()
-                    .padding(7)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 34, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(SettingsPalette.border, lineWidth: 1)
+                    )
             } else {
                 HStack(spacing: 14) {
                     Image("AppLogo")
                         .resizable()
                         .scaledToFit()
                         .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .stroke(SettingsPalette.border, lineWidth: 1)
+                        )
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Limit Bar")
@@ -2724,17 +2401,23 @@ struct LimitProgressBar: View {
 
 struct MenuBarView: View {
     @EnvironmentObject private var store: LimitStore
+    @State private var showsStats = false
 
     var body: some View {
         Group {
-            if store.connectedCount == 0 {
-                MenuSetupView()
+            if showsStats {
+                MenuStatsView(showsStats: $showsStats)
+            } else if store.connectedCount == 0 {
+                MenuSetupView(showsStats: $showsStats)
             } else {
-                MenuUsageView()
+                MenuUsageView(showsStats: $showsStats)
             }
         }
         .padding(14)
         .frame(width: 340)
+        .onDisappear {
+            showsStats = false
+        }
     }
 }
 
@@ -2789,24 +2472,75 @@ struct VerticalMenuBar: View {
     }
 }
 
+struct GaugeRingsIcon: View {
+    var body: some View {
+        GeometryReader { proxy in
+            let size = min(proxy.size.width, proxy.size.height)
+            let outerLine = max(size * 0.14, 2.2)
+            let innerLine = max(size * 0.135, 2.0)
+            let innerScale: CGFloat = 0.59
+
+            ZStack {
+                Circle()
+                    .stroke(SettingsPalette.trackBorder.opacity(0.9), lineWidth: outerLine)
+                Circle()
+                    .trim(from: 0, to: 0.74)
+                    .stroke(
+                        LinearGradient(
+                            colors: [SettingsPalette.gaugeOuterStart, SettingsPalette.gaugeOuterEnd],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: StrokeStyle(lineWidth: outerLine, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-135))
+
+                Circle()
+                    .stroke(SettingsPalette.trackBorder.opacity(0.9), lineWidth: innerLine)
+                    .scaleEffect(innerScale)
+                Circle()
+                    .trim(from: 0, to: 0.59)
+                    .stroke(
+                        LinearGradient(
+                            colors: [SettingsPalette.gaugeInnerStart, SettingsPalette.gaugeInnerEnd],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: StrokeStyle(lineWidth: innerLine, lineCap: .round)
+                    )
+                    .scaleEffect(innerScale)
+                    .rotationEffect(.degrees(-135))
+            }
+            .padding(outerLine / 2)
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityHidden(true)
+    }
+}
+
 struct MenuSetupView: View {
     @EnvironmentObject private var store: LimitStore
+    @Binding var showsStats: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("AI Usage Limits")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text("Connect local AI usage")
+                    HStack(spacing: 7) {
+                        GaugeRingsIcon()
+                            .frame(width: 18, height: 18)
+                        Text("Usage Limits")
+                            .font(.system(size: 16, weight: .semibold))
+                    }
+                    Text("Connect local usage")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                MenuHeaderIconButton(systemName: "chart.xyaxis.line", helpText: "Usage history") {
-                    UsageHistoryWindowPresenter.shared.open()
+                MenuHeaderIconButton(systemName: "chart.xyaxis.line", helpText: "Usage stats") {
+                    showsStats = true
                 }
 
                 MenuHeaderIconButton(systemName: "gearshape", helpText: "Open settings") {
@@ -2837,12 +2571,17 @@ struct MenuSetupView: View {
 
 struct MenuUsageView: View {
     @EnvironmentObject private var store: LimitStore
+    @Binding var showsStats: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text("AI Usage Limits")
-                    .font(.system(size: 16, weight: .semibold))
+                HStack(spacing: 7) {
+                    GaugeRingsIcon()
+                        .frame(width: 18, height: 18)
+                    Text("Usage Limits")
+                        .font(.system(size: 16, weight: .semibold))
+                }
                 Spacer()
 
                 if store.isRefreshing {
@@ -2856,8 +2595,8 @@ struct MenuUsageView: View {
                     }
                 }
 
-                MenuHeaderIconButton(systemName: "chart.xyaxis.line", helpText: "Usage history") {
-                    UsageHistoryWindowPresenter.shared.open()
+                MenuHeaderIconButton(systemName: "chart.xyaxis.line", helpText: "Usage stats") {
+                    showsStats = true
                 }
 
                 MenuHeaderIconButton(systemName: "gearshape", helpText: "Open settings") {
@@ -3036,13 +2775,19 @@ private func shortProviderError(_ service: ServiceLimit) -> String {
 struct MenuHeaderIconButton: View {
     let systemName: String
     var helpText = "Quit Limit Bar"
+    var isActive = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isActive ? SettingsPalette.actionText : .primary)
                 .frame(width: 26, height: 26)
+                .background(
+                    isActive ? SettingsPalette.actionButtonSurface : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -3055,9 +2800,11 @@ struct SettingsWindowView: View {
     @StateObject private var notificationSettings = NotificationPreferencesStore.shared
     @StateObject private var menuBarDisplaySettings = MenuBarDisplayPreferencesStore.shared
     @StateObject private var refreshPreferences = RefreshPreferencesStore.shared
+    @StateObject private var history = UsageHistoryStore.shared
     @StateObject private var appUpdater = AppUpdater.shared
     @State private var startsAtLogin = LaunchAtLoginController.isEnabled
     @State private var notificationDetailsExpanded = false
+    @State private var confirmsHistoryClear = false
 
     var body: some View {
         ScrollView {
@@ -3093,10 +2840,20 @@ struct SettingsWindowView: View {
     }
 
     private var settingsHeader: some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: 12) {
+            Image("AppLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 42, height: 42)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(SettingsPalette.border, lineWidth: 1)
+                )
+
+            VStack(alignment: .leading, spacing: 3) {
                 Text("Limit Bar Settings")
-                    .font(.system(size: 25, weight: .semibold, design: .rounded))
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
                 Text("Manage local providers, alerts, and updates.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -3192,15 +2949,46 @@ struct SettingsWindowView: View {
 
             automaticUpdatesRow
 
-            Divider()
-            HStack {
-                Label("Local usage history", systemImage: "chart.xyaxis.line")
-                Spacer()
-                SettingsPillButton(title: "View history") { UsageHistoryWindowPresenter.shared.open() }
-            }
+            Rectangle()
+                .fill(SettingsPalette.divider)
+                .frame(height: 1)
+
+            usageHistoryRow
         }
         .padding(12)
         .settingsCardSurface(cornerRadius: 15)
+        .confirmationDialog("Clear all usage history?", isPresented: $confirmsHistoryClear) {
+            Button("Clear history", role: .destructive) { history.clear() }
+        } message: {
+            Text("This removes recorded usage for every provider from this Mac.")
+        }
+    }
+
+    private var usageHistoryRow: some View {
+        HStack(spacing: 10) {
+            SettingsAccentIcon(systemName: "chart.xyaxis.line", tint: .purple)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Usage history")
+                    .font(.headline)
+                Text("Record up to 30 days locally for popover stats.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer()
+
+            if !history.samples.isEmpty {
+                SettingsPillButton(title: "Clear") {
+                    confirmsHistoryClear = true
+                }
+            }
+
+            Toggle("Record usage history", isOn: $history.isRecording)
+                .labelsHidden()
+                .toggleStyle(BrandedLoginToggleStyle())
+        }
     }
 
     private var refreshCadenceRow: some View {
@@ -3218,14 +3006,35 @@ struct SettingsWindowView: View {
 
             Spacer()
 
-            Picker("", selection: $refreshPreferences.interval) {
+            Menu {
                 ForEach(RefreshInterval.allCases) { item in
-                    Text(item.shortName).tag(item)
+                    Button {
+                        refreshPreferences.interval = item
+                    } label: {
+                        if item == refreshPreferences.interval {
+                            Label(item.shortName, systemImage: "checkmark")
+                        } else {
+                            Text(item.shortName)
+                        }
+                    }
                 }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(refreshPreferences.interval.shortName)
+                        .font(.callout.weight(.semibold))
+                        .monospacedDigit()
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(SettingsPalette.actionText)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(width: 95)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 108, height: 29)
+            .background(SettingsPalette.actionButtonSurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(SettingsPalette.actionBorder, lineWidth: 1))
+            .contentShape(Capsule())
         }
     }
 
@@ -3368,21 +3177,35 @@ struct SettingsWindowView: View {
                             .monospacedDigit()
                     }
 
-                    Toggle("Notify when usage is available again", isOn: Binding(
-                        get: { notificationSettings.preferences.notifyOnRecovery ?? true },
-                        set: { enabled in
-                            notificationSettings.preferences.notifyOnRecovery = enabled
-                            for service in LimitService.allCases { UsageNotificationCenter.clearRecoveryState(for: service) }
-                        }
-                    ))
-                    .font(.callout)
-                    Text("After a limit reaches 0%, alert once a refresh confirms at least 5% is available and no observed limit remains depleted.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-
-                    Text("Drag a handle or type a value. Recommended: 50%, 25%, and 10%. Applies to current and weekly balances.")
+                    Text("Drag handles or type values · Recommended: 50%, 25%, 10%.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+
+                    Rectangle()
+                        .fill(SettingsPalette.divider)
+                        .frame(height: 1)
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Recovery alerts")
+                                .font(.callout.weight(.semibold))
+                            Text("Alert once a depleted limit reaches 5%+.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 0)
+
+                        Toggle("Recovery alerts", isOn: Binding(
+                            get: { notificationSettings.preferences.notifyOnRecovery ?? true },
+                            set: { enabled in
+                                notificationSettings.preferences.notifyOnRecovery = enabled
+                                for service in LimitService.allCases { UsageNotificationCenter.clearRecoveryState(for: service) }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(BrandedLoginToggleStyle())
+                    }
                 }
                 .padding(.top, 10)
             }
@@ -3836,10 +3659,12 @@ struct SettingsPillButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.caption.weight(.semibold))
+                .font(.callout.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
                 .foregroundStyle(SettingsPalette.actionText)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 10)
+                .frame(width: 108, height: 29)
                 .background(
                     isHovering ? SettingsPalette.actionButtonSurfaceHover : SettingsPalette.actionButtonSurface,
                     in: Capsule()
@@ -3896,23 +3721,26 @@ enum ErrorAlertPresenter {
         alert.runModal()
     }
 
-    static func appAlertIcon() -> NSImage? {
-        guard let baseImage = NSApp.applicationIconImage ?? NSImage(named: "AppLogo") else {
+    static func appAlertIcon(size dimension: CGFloat = 64) -> NSImage? {
+        guard let baseImage = NSImage(named: "AppLogo") ?? NSApp.applicationIconImage else {
             return nil
         }
-        let size = NSSize(width: 64, height: 64)
+        let size = NSSize(width: dimension, height: dimension)
         let rect = NSRect(origin: .zero, size: size)
         let image = NSImage(size: size)
+        let radius = dimension * 0.225
 
         image.lockFocus()
         defer { image.unlockFocus() }
 
-        NSColor.clear.setFill()
-        rect.fill()
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSColor.clear.setFill()
+            rect.fill()
 
-        let clipPath = NSBezierPath(roundedRect: rect, xRadius: 14, yRadius: 14)
-        clipPath.addClip()
-        baseImage.draw(in: rect)
+            let clipPath = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+            clipPath.addClip()
+            baseImage.draw(in: rect)
+        }
 
         return image
     }
@@ -3938,7 +3766,7 @@ enum AntigravityAuthPresenter {
         let script = """
         tell application "Terminal"
             activate
-            do script "agy"
+            do script "agy login"
         end tell
         """
         let process = Process()
@@ -4235,7 +4063,7 @@ struct AppSurfaceBackground: View {
     }
 }
 
-private enum SettingsPalette {
+enum SettingsPalette {
     static let pageTop = adaptiveColor(light: NSColor(red: 0.96, green: 0.96, blue: 0.98, alpha: 1), dark: NSColor(red: 0.07, green: 0.09, blue: 0.12, alpha: 1))
     static let pageBottom = adaptiveColor(light: NSColor(red: 0.90, green: 0.91, blue: 0.95, alpha: 1), dark: NSColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1))
     static let pageGlow = adaptiveColor(light: NSColor(red: 0.38, green: 0.63, blue: 0.94, alpha: 0.14), dark: NSColor(red: 0.12, green: 0.22, blue: 0.31, alpha: 0.28))
@@ -4303,6 +4131,11 @@ private enum SettingsPalette {
 
     static let orangeFill = Color(red: 0.87, green: 0.46, blue: 0.33)
     static let orangeFillDark = Color(red: 0.66, green: 0.27, blue: 0.18)
+
+    static let gaugeOuterStart = adaptiveColor(light: NSColor(red: 0.13, green: 0.89, blue: 0.81, alpha: 1), dark: NSColor(red: 0.37, green: 1.00, blue: 0.93, alpha: 1))
+    static let gaugeOuterEnd = adaptiveColor(light: NSColor(red: 0.05, green: 0.52, blue: 0.66, alpha: 1), dark: NSColor(red: 0.10, green: 0.61, blue: 0.72, alpha: 1))
+    static let gaugeInnerStart = adaptiveColor(light: NSColor(red: 0.55, green: 0.48, blue: 1.00, alpha: 1), dark: NSColor(red: 0.78, green: 0.71, blue: 1.00, alpha: 1))
+    static let gaugeInnerEnd = adaptiveColor(light: NSColor(red: 0.29, green: 0.25, blue: 0.83, alpha: 1), dark: NSColor(red: 0.36, green: 0.32, blue: 0.88, alpha: 1))
 }
 
 private enum SettingsAccentTint {
@@ -4378,7 +4211,7 @@ private extension ServiceLimit {
     }
 }
 
-private extension View {
+extension View {
     func limitCard() -> some View {
         background(SettingsPalette.surfaceShell, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .overlay(

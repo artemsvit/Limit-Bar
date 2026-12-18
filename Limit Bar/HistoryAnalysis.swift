@@ -19,6 +19,14 @@ struct HistoryReading: Identifiable {
     var id: UUID { sample.id }
 }
 
+struct UsageBucket: Identifiable, Equatable {
+    let id: Int
+    let start: Date
+    let end: Date
+    let burned: Int
+    let hasObservations: Bool
+}
+
 struct HistoryAnalysis {
     static let maximumGap: TimeInterval = 1_800
     let readings: [HistoryReading]
@@ -49,6 +57,55 @@ struct HistoryAnalysis {
     }
     var comparableIntervals: Int { readings.filter { $0.change != nil }.count }
     var balanceIncreases: Int { readings.filter { ($0.change ?? 0) > 0 }.count }
+    var resetCount: Int { readings.filter { ($0.change ?? 0) >= 5 }.count }
+
+    var coveredDuration: TimeInterval {
+        var total: TimeInterval = 0
+        for index in 1..<readings.count where readings[index].change != nil {
+            let delta = readings[index].sample.date.timeIntervalSince(readings[index - 1].sample.date)
+            if delta > 0 { total += delta }
+        }
+        return total
+    }
+
+    var dropRatePerHour: Double? {
+        guard coveredDuration >= 1_800 else { return nil }
+        return Double(observedDrop) / (coveredDuration / 3_600)
+    }
+
+    /// Aggregates observed consumption into `count` equal time buckets ending at `now`.
+    func burnBuckets(count: Int, duration: TimeInterval, now: Date = Date()) -> [UsageBucket] {
+        guard count > 0, duration > 0 else { return [] }
+        let start = now.addingTimeInterval(-duration)
+        let step = duration / Double(count)
+
+        var burned = [Int](repeating: 0, count: count)
+        var observed = [Bool](repeating: false, count: count)
+
+        for reading in readings {
+            let offset = reading.sample.date.timeIntervalSince(start)
+            guard offset >= 0, offset <= duration else { continue }
+            let index = min(max(Int(offset / step), 0), count - 1)
+            if reading.value != nil {
+                observed[index] = true
+            }
+            if let change = reading.change, change < 0 {
+                burned[index] += -change
+            }
+        }
+
+        return (0..<count).map { index in
+            let bucketStart = start.addingTimeInterval(Double(index) * step)
+            let bucketEnd = bucketStart.addingTimeInterval(step)
+            return UsageBucket(
+                id: index,
+                start: bucketStart,
+                end: bucketEnd,
+                burned: burned[index],
+                hasObservations: observed[index]
+            )
+        }
+    }
 
     func nearest(to date: Date?) -> HistoryReading? {
         guard let date else { return readings.last }
